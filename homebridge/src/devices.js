@@ -4,6 +4,7 @@ import { hexToHs, planNightLight, planSpeaker } from './plan.js';
 
 const STALE_MS = 30_000;
 const DIM = 30;
+const FAVORITE_SOUNDS = ['Rain', 'White Noise', 'Waves', 'Lullaby'];
 
 // Apple Home accepts letters, numbers, spaces, apostrophes and simple punctuation in names.
 export function homeName(name) {
@@ -14,31 +15,66 @@ export function homeName(name) {
     .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
 }
 
+// One physical device. Each of its controls is a separate accessory, because Apple Home
+// drops the names of controls that are grouped inside one.
 class Device {
-  constructor(platform, name, accessory) {
+  constructor(platform, name) {
     this.platform = platform;
     this.name = name;
-    this.accessory = accessory;
     this.hap = platform.api.hap;
     this.state = {};
     this.pending = {};
     this.work = Promise.resolve();
     this.held = new Map();
-    this.bound = new WeakSet();
+    this.accessories = new Map();
+    this.services = new Map();
     this.readAt = Date.now();
-    accessory
-      .getService(this.hap.Service.AccessoryInformation)
-      .setCharacteristic(this.hap.Characteristic.Manufacturer, 'Nanit')
-      .setCharacteristic(this.hap.Characteristic.SerialNumber, name);
   }
 
-  service(type, name, subtype) {
-    const found = subtype ? this.accessory.getServiceById(type, subtype) : this.accessory.getService(type);
-    if (found) return found;
-    const service = this.accessory.addService(type, name, subtype);
-    service.addOptionalCharacteristic(this.hap.Characteristic.ConfiguredName);
-    service.setCharacteristic(this.hap.Characteristic.ConfiguredName, name);
-    return service;
+  title(thing) {
+    return homeName(`${this.room} ${thing}`);
+  }
+
+  // Creates tiles that are missing and removes tiles that no longer apply.
+  sync() {
+    const wanted = this.tiles();
+    const added = [];
+    for (const { part, thing } of wanted) {
+      if (this.accessories.has(part)) continue;
+      const uuid = this.hap.uuid.generate(`cribside:${this.kind}:${this.name}:${part}`);
+      const accessory = new this.platform.api.platformAccessory(this.title(thing), uuid);
+      accessory.context = { kind: this.kind, device: this.name, part };
+      this.adopt(accessory);
+      added.push(accessory);
+    }
+    const gone = [...this.accessories]
+      .filter(([part]) => !wanted.some((tile) => tile.part === part) && !this.keeps(part))
+      .map(([part, accessory]) => {
+        this.accessories.delete(part);
+        this.services.delete(part);
+        return accessory;
+      });
+    if (added.length) this.platform.register(added);
+    if (gone.length) this.platform.unregister(gone);
+    if (added.length) this.show();
+  }
+
+  keeps() {
+    return false;
+  }
+
+  adopt(accessory) {
+    const { Service, Characteristic } = this.hap;
+    const { part } = accessory.context;
+    const type = Service[this.serviceName(part)];
+    const service = accessory.getService(type) ?? accessory.addService(type, accessory.displayName);
+    accessory
+      .getService(Service.AccessoryInformation)
+      .setCharacteristic(Characteristic.Manufacturer, 'Nanit')
+      .setCharacteristic(Characteristic.SerialNumber, `${this.name} ${part}`);
+    this.accessories.set(part, accessory);
+    this.services.set(part, service);
+    this.wire(part, service);
   }
 
   // A tile left at 0% can come on at 100% when tapped.
@@ -49,8 +85,6 @@ class Device {
 
   bind(service, characteristic, change) {
     const target = service.getCharacteristic(characteristic);
-    if (this.bound.has(target)) return;
-    this.bound.add(target);
     target.onGet(() => this.read(target));
     if (change) target.onSet((value) => this.queue(change(value)));
   }
@@ -63,8 +97,9 @@ class Device {
     return target.value;
   }
 
-  set(service, characteristic, value) {
-    if (value !== undefined) service.updateCharacteristic(characteristic, value);
+  set(part, characteristic, value) {
+    const service = this.services.get(part);
+    if (service && value !== undefined) service.updateCharacteristic(characteristic, value);
   }
 
   // Apple Home writes a scene one value at a time, so wait a moment and send them together.
@@ -91,7 +126,7 @@ class Device {
         if (result.confirmed === false) this.hold(key);
         this.take(result);
       } catch (error) {
-        this.platform.log.warn(`${this.accessory.displayName}: ${error.message}`);
+        this.platform.log.warn(`${this.name}: ${error.message}`);
         this.hold(key);
       }
     }
@@ -117,61 +152,64 @@ class Device {
   }
 }
 
+const SPEAKER_TILES = {
+  light: 'Lightbulb',
+  sound: 'Fanv2',
+  clock: 'Switch',
+  temperature: 'TemperatureSensor',
+  humidity: 'HumiditySensor',
+};
+
 export class SoundAndLight extends Device {
-  static title(name) {
-    return homeName(name);
+  kind = 'sound_and_light';
+
+  get room() {
+    return this.name.replace(/\s*sound( \+| and) light$/i, '');
   }
 
-  constructor(platform, name, accessory) {
-    super(platform, name, accessory);
-    const { Service, Characteristic } = this.hap;
-
-    this.light = this.service(Service.Lightbulb, 'Light');
-    this.startDim(this.light);
-    this.bind(this.light, Characteristic.On, (on) => ({ light: { on } }));
-    this.bind(this.light, Characteristic.Brightness, (brightness) => ({ light: { brightness } }));
-    this.bind(this.light, Characteristic.Hue, (hue) => ({ light: { hue } }));
-    this.bind(this.light, Characteristic.Saturation, (saturation) => ({ light: { saturation } }));
-
-    // Apple Home has no volume slider, so the sound is a fan and its speed is the volume.
-    this.sound = this.service(Service.Fanv2, 'Sound');
-    this.bind(this.sound, Characteristic.Active, (active) => ({ sound: { on: active === 1 } }));
-    this.bind(this.sound, Characteristic.RotationSpeed, (volume) => ({ sound: { volume } }));
-
-    this.clock = this.service(Service.Switch, 'Clock', 'clock');
-    this.bind(this.clock, Characteristic.On, (clock) => ({ clock }));
-
-    this.temperature = this.service(Service.TemperatureSensor, 'Temperature');
-    this.bind(this.temperature, Characteristic.CurrentTemperature);
-    this.humidity = this.service(Service.HumiditySensor, 'Humidity');
-    this.bind(this.humidity, Characteristic.CurrentRelativeHumidity);
-
-    for (const track of this.trackServices()) this.bindTrack(track, track.subtype.slice('track:'.length));
+  tiles() {
+    const chosen = this.platform.config.tracks ?? FAVORITE_SOUNDS;
+    const sounds = chosen.filter((name) => this.available?.includes(name));
+    return [
+      { part: 'light', thing: 'Light' },
+      { part: 'sound', thing: 'Sound' },
+      ...sounds.map((name) => ({ part: `track:${name}`, thing: name })),
+      ...(this.platform.config.clock ? [{ part: 'clock', thing: 'Clock' }] : []),
+      { part: 'temperature', thing: 'Temperature' },
+      { part: 'humidity', thing: 'Humidity' },
+    ];
   }
 
-  trackServices() {
-    return this.accessory.services.filter((service) => service.subtype?.startsWith('track:'));
+  // Sound tiles stay until the speaker has said which sounds it has.
+  keeps(part) {
+    return !this.available && part.startsWith('track:');
   }
 
-  bindTrack(service, name) {
-    this.bind(service, this.hap.Characteristic.On, (on) => ({ tracks: { [name]: on } }));
+  serviceName(part) {
+    return part.startsWith('track:') ? 'Switch' : SPEAKER_TILES[part];
   }
 
-  addTracks(available) {
-    if (!available.length) return;
-    const chosen = this.platform.config.tracks;
-    const wanted = chosen ? available.filter((name) => chosen.includes(name)) : available;
-    const before = this.trackServices().length;
-    let changed = false;
-    for (const name of wanted) {
-      changed ||= !this.accessory.getServiceById(this.hap.Service.Switch, `track:${name}`);
-      this.bindTrack(this.service(this.hap.Service.Switch, name, `track:${name}`), name);
-    }
-    for (const service of this.trackServices()) {
-      if (!wanted.includes(service.subtype.slice('track:'.length))) this.accessory.removeService(service);
-    }
-    if (this.registered && (changed || before !== this.trackServices().length)) {
-      this.platform.api.updatePlatformAccessories([this.accessory]);
+  wire(part, service) {
+    const { Characteristic } = this.hap;
+    if (part === 'light') {
+      this.startDim(service);
+      this.bind(service, Characteristic.On, (on) => ({ light: { on } }));
+      this.bind(service, Characteristic.Brightness, (brightness) => ({ light: { brightness } }));
+      this.bind(service, Characteristic.Hue, (hue) => ({ light: { hue } }));
+      this.bind(service, Characteristic.Saturation, (saturation) => ({ light: { saturation } }));
+    } else if (part === 'sound') {
+      // Apple Home has no volume slider, so the sound is a fan and its speed is the volume.
+      this.bind(service, Characteristic.Active, (active) => ({ sound: { on: active === 1 } }));
+      this.bind(service, Characteristic.RotationSpeed, (volume) => ({ sound: { volume } }));
+    } else if (part === 'clock') {
+      this.bind(service, Characteristic.On, (clock) => ({ clock }));
+    } else if (part === 'temperature') {
+      this.bind(service, Characteristic.CurrentTemperature);
+    } else if (part === 'humidity') {
+      this.bind(service, Characteristic.CurrentRelativeHumidity);
+    } else {
+      const name = part.slice('track:'.length);
+      this.bind(service, Characteristic.On, (on) => ({ tracks: { [name]: on } }));
     }
   }
 
@@ -182,12 +220,13 @@ export class SoundAndLight extends Device {
         this.unreachable = false;
         this.readAt = Date.now();
         this.state = status;
-        this.addTracks(status.available_tracks ?? []);
+        if (status.available_tracks?.length) this.available = status.available_tracks;
+        this.sync();
         this.show();
       })
       .catch((error) => {
         this.unreachable = true;
-        this.platform.log.warn(`${this.accessory.displayName}: ${error.message}`);
+        this.platform.log.warn(`${this.name}: ${error.message}`);
       })
       .finally(() => {
         this.reading = undefined;
@@ -206,42 +245,50 @@ export class SoundAndLight extends Device {
   show() {
     const { Characteristic } = this.hap;
     const state = this.state;
-    this.set(this.light, Characteristic.On, state.light_on);
+    this.set('light', Characteristic.On, state.light_on);
     // Off reads as 0. Keep the last level so the slider doesn't collapse.
-    this.set(this.light, Characteristic.Brightness, state.light_brightness || undefined);
+    this.set('light', Characteristic.Brightness, state.light_brightness || undefined);
     if (state.light_color) {
       const [hue, saturation] = hexToHs(state.light_color);
-      this.set(this.light, Characteristic.Hue, hue);
-      this.set(this.light, Characteristic.Saturation, saturation);
+      this.set('light', Characteristic.Hue, hue);
+      this.set('light', Characteristic.Saturation, saturation);
     }
     if (state.sound_playing !== undefined) {
-      this.set(this.sound, Characteristic.Active, state.sound_playing ? 1 : 0);
-      for (const service of this.trackServices()) {
-        const playing = state.sound_playing && service.subtype === `track:${state.track}`;
-        this.set(service, Characteristic.On, Boolean(playing));
+      this.set('sound', Characteristic.Active, state.sound_playing ? 1 : 0);
+      for (const part of this.services.keys()) {
+        if (!part.startsWith('track:')) continue;
+        this.set(part, Characteristic.On, state.sound_playing && part === `track:${state.track}`);
       }
     }
-    this.set(this.sound, Characteristic.RotationSpeed, state.volume);
-    this.set(this.clock, Characteristic.On, state.clock_on);
-    this.set(this.temperature, Characteristic.CurrentTemperature, state.temperature_c);
-    this.set(this.humidity, Characteristic.CurrentRelativeHumidity, state.humidity);
+    this.set('sound', Characteristic.RotationSpeed, state.volume);
+    this.set('clock', Characteristic.On, state.clock_on);
+    this.set('temperature', Characteristic.CurrentTemperature, state.temperature_c);
+    this.set('humidity', Characteristic.CurrentRelativeHumidity, state.humidity);
   }
 }
 
 // Cribside can switch a camera's night light but cannot read it, so the tile shows the last change.
 export class NightLight extends Device {
-  static title(name) {
-    return homeName(`${name.replace(/ camera( \d+)?$/i, '$1')} night light`);
+  kind = 'camera';
+
+  get room() {
+    return this.name.replace(/ camera( \d+)?$/i, '$1');
   }
 
-  constructor(platform, name, accessory) {
-    super(platform, name, accessory);
-    const { Service, Characteristic } = this.hap;
-    this.light = this.service(Service.Lightbulb, 'Night light');
-    this.startDim(this.light);
-    this.bind(this.light, Characteristic.On, (on) => ({ night: { on } }));
-    this.bind(this.light, Characteristic.Brightness, (brightness) => ({ night: { brightness } }));
-    this.state = { on: this.light.getCharacteristic(Characteristic.On).value };
+  tiles() {
+    return [{ part: 'camera-light', thing: 'Camera Light' }];
+  }
+
+  serviceName() {
+    return 'Lightbulb';
+  }
+
+  wire(part, service) {
+    const { Characteristic } = this.hap;
+    this.startDim(service);
+    this.bind(service, Characteristic.On, (on) => ({ night: { on } }));
+    this.bind(service, Characteristic.Brightness, (brightness) => ({ night: { brightness } }));
+    this.state = { on: service.getCharacteristic(Characteristic.On).value };
   }
 
   async refresh() {}
@@ -256,7 +303,7 @@ export class NightLight extends Device {
   }
 
   show() {
-    this.set(this.light, this.hap.Characteristic.On, this.state.on);
-    this.set(this.light, this.hap.Characteristic.Brightness, this.state.brightness);
+    this.set('camera-light', this.hap.Characteristic.On, this.state.on);
+    this.set('camera-light', this.hap.Characteristic.Brightness, this.state.brightness);
   }
 }

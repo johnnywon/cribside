@@ -41,7 +41,7 @@ export function createClient(url, { timeoutMs = 45_000 } = {}) {
       const { session } = await request('initialize', {
         protocolVersion: PROTOCOL,
         capabilities: {},
-        clientInfo: { name: 'homebridge-cribside', version: '0.1.0' },
+        clientInfo: { name: 'homebridge-cribside', version: '0.2.0' },
       });
       try {
         await send('POST', session, { jsonrpc: '2.0', method: 'notifications/initialized' });

@@ -4,13 +4,17 @@ A Homebridge plugin that adds the Nanit Sound + Light and camera night lights to
 
 ## In Apple Home
 
-- Light: on, off, brightness and color.
-- Sound: on and off. The fan speed is the volume.
-- One switch for each sound.
-- The clock display, temperature and humidity.
-- One night light for each camera. The tile shows the last change made from Apple Home.
+Each control is its own tile, named for the room. A speaker named `Nursery Sound + Light` gives:
 
-Changes made in the Nanit app show within two minutes.
+| Tile | Controls |
+| --- | --- |
+| Nursery Light | On, off, brightness and color |
+| Nursery Sound | On and off. The fan speed is the volume |
+| Nursery Rain, White Noise, Waves, Lullaby | Plays that sound |
+| Nursery Temperature, Nursery Humidity | Readings |
+| Nursery Camera Light | The camera night light |
+
+The camera light tile shows the last change made from Apple Home. Changes made in the Nanit app show within two minutes.
 
 ## Install
 
@@ -18,7 +22,7 @@ Start Cribside first with `cribside service install`. Then, in this folder:
 
 ```bash
 npm pack
-npm install -g homebridge ./homebridge-cribside-0.1.0.tgz
+npm install -g homebridge ./homebridge-cribside-0.2.0.tgz
 ```
 
 Add the platform to the Homebridge `config.json`:
@@ -30,7 +34,8 @@ Add the platform to the Homebridge `config.json`:
 | Setting | Meaning | Default |
 | --- | --- | --- |
 | `url` | Cribside's address | `http://127.0.0.1:8787/mcp` |
-| `tracks` | Sounds that get a switch, such as `["Rain", "White Noise"]` | All |
+| `tracks` | Sounds that get a tile, such as `["Rain", "Birds"]` | Rain, White Noise, Waves, Lullaby |
+| `clock` | Adds a tile for the clock display | `false` |
 | `pollSeconds` | How often to read the speaker | 120 |
 
 In the Home app, tap +, Add Accessory, More options, choose the bridge and enter the code Homebridge prints.
