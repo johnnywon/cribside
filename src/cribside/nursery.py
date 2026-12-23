@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from dataclasses import dataclass
@@ -40,6 +41,11 @@ SLEEP_STATES = {
 }
 
 
+def device_id(uid: str) -> str:
+    """A handle that outlives renames, without repeating Nanit's own identifier."""
+    return hashlib.sha256(uid.encode()).hexdigest()[:12]
+
+
 @dataclass
 class Camera:
     name: str
@@ -55,6 +61,7 @@ class Nursery:
         self._http: aiohttp.ClientSession | None = None
         self._client: NanitClient | None = None
         self._speakers: dict[str, Speaker] = {}
+        self._partial = False
         self._cameras: dict[str, Camera] = {}
         self._listed_at: float | None = None
         self._setup = asyncio.Lock()
@@ -126,6 +133,7 @@ class Nursery:
                 for baby in babies
                 if baby.speaker_uid
             }
+            partial = False
             try:
                 for speaker in await client.async_get_account_speakers():
                     names[speaker.uid] = speaker.name or names.get(speaker.uid) or "Sound + Light"
@@ -133,6 +141,10 @@ class Nursery:
                 raise
             except NanitConnectionError as err:
                 LOG.warning("Full speaker list unavailable: %s", type(err).__name__)
+                partial = True
+                # Keep what is already known, so an outage doesn't rename or remove a speaker.
+                names |= {uid: speaker.name for uid, speaker in self._speakers.items()}
+            self._partial = partial
 
             names = self._distinct(names)
             for uid, name in names.items():
@@ -185,6 +197,9 @@ class Nursery:
             names = ", ".join(device.name for device in choices)
             raise CribsideError(f"Which {kind}? Choose from: {names}.")
         key = wanted.strip().casefold()
+        for uid, device in devices.items():
+            if device_id(uid) == key:
+                return device
         for nickname, name in self.config.nicknames.items():
             if nickname.casefold() == key:
                 key = name.casefold()
@@ -214,19 +229,18 @@ class Nursery:
         for nickname, name in self.config.nicknames.items():
             nicknames.setdefault(name, []).append(nickname)
 
-        def entry(kind: str, name: str, **extra: Any) -> dict[str, Any]:
-            result = {"name": name, "type": kind, **extra}
+        def entry(kind: str, uid: str, name: str, **extra: Any) -> dict[str, Any]:
+            result = {"name": name, "type": kind, "id": device_id(uid), **extra}
             if name in nicknames:
                 result["nicknames"] = nicknames[name]
             return result
 
-        devices = [entry("sound_and_light", s.name) for s in self._speakers.values()]
-        for camera in self._cameras.values():
+        devices = [entry("sound_and_light", uid, s.name) for uid, s in self._speakers.items()]
+        for uid, camera in self._cameras.items():
             online = camera.baby.camera_connected
-            devices.append(
-                entry("camera", camera.name, **({} if online is None else {"online": online}))
-            )
-        return {"devices": devices}
+            extra = {} if online is None else {"online": online}
+            devices.append(entry("camera", uid, camera.name, **extra))
+        return {"devices": devices} | ({"partial": True} if self._partial else {})
 
     async def get_status(self, device: str | None = None) -> dict[str, Any]:
         return await (await self._speaker(device)).status()

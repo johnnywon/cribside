@@ -38,13 +38,20 @@ export function createClient(url, { timeoutMs = 45_000 } = {}) {
 
   return {
     async call(tool, args = {}) {
-      const { session } = await request('initialize', {
-        protocolVersion: PROTOCOL,
-        capabilities: {},
-        clientInfo: { name: 'homebridge-cribside', version: '0.3.0' },
-      });
+      let session;
       try {
+        ({ session } = await request('initialize', {
+          protocolVersion: PROTOCOL,
+          capabilities: {},
+          clientInfo: { name: 'homebridge-cribside', version: '0.4.0' },
+        }));
         await send('POST', session, { jsonrpc: '2.0', method: 'notifications/initialized' });
+      } catch (error) {
+        // Nothing was asked of a device yet.
+        error.notSent = true;
+        throw error;
+      }
+      try {
         const { result } = await request('tools/call', { name: tool, arguments: args }, session);
         if (result.isError) {
           const reason = result.content.map((part) => part.text ?? '').join(' ').trim();

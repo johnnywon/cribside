@@ -1,6 +1,6 @@
 {
   "name": "homebridge-cribside",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Nanit Sound + Light and night light controls in Apple Home, through Cribside",
   "license": "MIT",
   "type": "module",
@@ -10,7 +10,7 @@
     "node": "^22.20.0 || ^24 || ^26",
     "homebridge": "^2.0.0"
   },
-  "files": ["src"],
+  "files": ["src", "tools", "patches"],
   "scripts": {
     "test": "node --test"
   },

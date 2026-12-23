@@ -125,6 +125,7 @@ class FakeCloud:
         self.access, self.refresh = token("first"), "refresh-0"
         self.refreshes = 0
         self.speakers = [{"uid": "S1", "name": "Blue room"}]
+        self.speakers_down = False
         self.babies = [
             {
                 "uid": "B1",
@@ -140,7 +141,7 @@ class FakeCloud:
         app.router.add_post("/login", self.login)
         app.router.add_post("/tokens/refresh", self.do_refresh)
         app.router.add_get("/babies", self.authorized(lambda: {"babies": self.babies}))
-        app.router.add_get("/speakers", self.authorized(lambda: {"speakers": self.speakers}))
+        app.router.add_get("/speakers", self.authorized(self.speaker_list))
         app.router.add_get("/babies/B1/feed", self.authorized(lambda: {"feed": self.feed}))
         self.runner = web.AppRunner(app)
         await self.runner.setup()
@@ -151,6 +152,11 @@ class FakeCloud:
 
     async def __aexit__(self, *_):
         await self.runner.cleanup()
+
+    def speaker_list(self):
+        if self.speakers_down:
+            raise web.HTTPInternalServerError
+        return {"speakers": self.speakers}
 
     def authorized(self, body):
         async def handler(request):

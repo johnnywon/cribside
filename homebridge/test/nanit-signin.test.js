@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import test from 'node:test';
 
-import { save, signIn } from '../tools/nanit-signin.mjs';
+import { save, signIn, signInAndSave, terminal } from '../tools/nanit-signin.mjs';
 
 const reply = (status, body) => ({ status, ok: status < 300, json: async () => body });
 const answers = (...list) => async () => list.shift();
@@ -56,4 +57,54 @@ test('saves the token privately and adds the cameras to Homebridge', (t) => {
   for (const name of ['config.json', 'nanit-tokens.json']) {
     assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600, name);
   }
+});
+
+test('signing in again keeps the other camera settings', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const camera = { platform: 'NanitCamera', name: 'Cameras', _bridge: { port: 51900 }, ffmpegPath: '/x/ffmpeg' };
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ platforms: [camera] }));
+
+  save(dir, { email: 'parent@example.com', token: 'token-1' });
+
+  const [saved] = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')).platforms;
+  assert.deepEqual(saved._bridge, { port: 51900 });
+  assert.equal(saved.ffmpegPath, '/x/ffmpeg');
+  assert.equal(saved.name, 'Cameras');
+});
+
+test('asks for nothing when there is no Homebridge config to save into', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'signin-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let asked = 0;
+
+  await assert.rejects(signInAndSave({ dir, ask: async () => String(++asked) }), /config\.json/);
+  assert.equal(asked, 0);
+});
+
+test('a password typed or pasted never comes back on screen', async () => {
+  const input = new PassThrough();
+  let screen = '';
+  const output = new Writable({
+    write(chunk, encoding, done) {
+      screen += chunk;
+      done();
+    },
+  });
+  const { ask, close } = terminal({ input, screen: output });
+
+  const email = ask('Nanit email: ');
+  input.write('parent@example.com\rpasted-password\r');
+  await email;
+  const password = ask('Nanit password: ', { hidden: true });
+  input.write('not-a-real-password\r');
+  await password;
+  const code = ask('Code: ');
+  input.write('\x1b[A\r');
+
+  assert.equal(await code, '');
+  assert.equal(screen.includes('password-'), false);
+  assert.equal(screen.includes('pasted-password'), false);
+  assert.equal(screen.includes('not-a-real-password'), false);
+  close();
 });

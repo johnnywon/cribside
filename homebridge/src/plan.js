@@ -23,6 +23,44 @@ export function hexToHs(hex) {
   return [Math.round(sector * 60), max ? Math.round((delta / max) * 100) : 0];
 }
 
+const turnsOff = (light) => light.on === false || light.brightness === 0;
+
+// Values Apple Home writes within a moment of each other belong to one request.
+export function merge(into, change) {
+  for (const [key, value] of Object.entries(change)) {
+    into[key] = typeof value === 'object' ? { ...into[key], ...value } : value;
+  }
+  return into;
+}
+
+// A later request wins over one that is still waiting to be sent.
+export function supersede(waiting, change) {
+  const next = { ...waiting };
+  if (change.clock !== undefined) next.clock = change.clock;
+  for (const key of ['light', 'night']) {
+    if (!change[key]) continue;
+    const kept = turnsOff(change[key]) ? {} : { ...next[key] };
+    if (change[key].on === true) {
+      delete kept.on;
+      if (kept.brightness === 0) delete kept.brightness;
+    }
+    next[key] = { ...kept, ...change[key] };
+  }
+  const { sound, tracks } = change;
+  if (!sound && !tracks) return next;
+  const off = sound?.on === false || sound?.volume === 0;
+  const chose = Object.values(tracks ?? {}).includes(true);
+  const kept = off ? {} : { ...next.sound };
+  if (chose || sound?.on === true) {
+    delete kept.on;
+    if (kept.volume === 0) delete kept.volume;
+  }
+  next.sound = { ...kept, ...sound };
+  const older = off ? [] : Object.entries(next.tracks ?? {}).filter(([, on]) => !(chose && on));
+  next.tracks = { ...Object.fromEntries(older), ...tracks };
+  return next;
+}
+
 export function planSpeaker(device, { light = {}, sound = {}, tracks = {}, clock }, state = {}) {
   const commands = [];
   const settings = {};
@@ -31,7 +69,9 @@ export function planSpeaker(device, { light = {}, sound = {}, tracks = {}, clock
 
   if (sound.on === false || sound.volume === 0) commands.push(['stop_sound', { device }]);
   else if (wanted) commands.push(['play_sound', { device, track: wanted, ...volume }]);
-  else if (state.sound_playing && tracks[state.track] === false) commands.push(['stop_sound', { device }]);
+  else if ((state.sound_playing && tracks[state.track] === false) || tracks[state.asked_track] === false) {
+    commands.push(['stop_sound', { device }]);
+  }
   else if (sound.on) commands.push(['play_sound', { device, ...volume }]);
   else Object.assign(settings, volume);
 

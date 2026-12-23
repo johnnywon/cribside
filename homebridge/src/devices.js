@@ -1,10 +1,16 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { hexToHs, planNightLight, planSpeaker } from './plan.js';
+import { hexToHs, merge, planNightLight, planSpeaker, supersede } from './plan.js';
 
 const STALE_MS = 30_000;
 const DIM = 30;
+const QUIET_VOLUME = 10;
 const FAVORITE_SOUNDS = ['Rain', 'White Noise', 'Waves', 'Lullaby'];
+// The parts of a change that become separate Cribside commands.
+const PARTS = [['sound', 'tracks', 'clock'], ['light'], ['night']];
+
+const quiets = ([tool, args]) =>
+  tool === 'stop_sound' || ((tool === 'set_light' || tool === 'set_night_light') && args.on === false);
 
 // Apple Home accepts letters, numbers, spaces, apostrophes and simple punctuation in names.
 export function homeName(name) {
@@ -18,17 +24,24 @@ export function homeName(name) {
 // One physical device. Each of its controls is a separate accessory, because Apple Home
 // drops the names of controls that are grouped inside one.
 class Device {
-  constructor(platform, name) {
+  constructor(platform, name, id) {
     this.platform = platform;
     this.name = name;
+    this.id = id;
     this.hap = platform.api.hap;
     this.state = {};
-    this.pending = {};
-    this.work = Promise.resolve();
-    this.held = new Map();
+    this.incoming = {};
+    this.waiting = {};
+    this.held = new Set();
+    this.levels = {};
     this.accessories = new Map();
     this.services = new Map();
     this.readAt = Date.now();
+  }
+
+  // Cribside is asked by id where it gives one, so a rename in the Nanit app changes nothing.
+  get ref() {
+    return this.id ?? this.name;
   }
 
   title(thing) {
@@ -41,9 +54,9 @@ class Device {
     const added = [];
     for (const { part, thing } of wanted) {
       if (this.accessories.has(part)) continue;
-      const uuid = this.hap.uuid.generate(`cribside:${this.kind}:${this.name}:${part}`);
+      const uuid = this.hap.uuid.generate(`cribside:${this.kind}:${this.ref}:${part}`);
       const accessory = new this.platform.api.platformAccessory(this.title(thing), uuid);
-      accessory.context = { kind: this.kind, device: this.name, part };
+      accessory.context = { kind: this.kind, device: this.name, part, ...(this.id && { id: this.id }) };
       this.adopt(accessory);
       added.push(accessory);
     }
@@ -75,18 +88,42 @@ class Device {
     this.accessories.set(part, accessory);
     this.services.set(part, service);
     this.wire(part, service);
+    if (this.id && !accessory.context.id) {
+      accessory.context.id = this.id;
+      this.platform.update([accessory]);
+    }
   }
 
   // A tile left at 0% can come on at 100% when tapped.
-  startDim(service) {
+  startDim(part, service) {
     const brightness = service.getCharacteristic(this.hap.Characteristic.Brightness);
     if (!brightness.value) brightness.updateValue(DIM);
+    this.levels[part] = brightness.value;
+  }
+
+  // Shows a brightness or volume. Off reads as 0, so the last level stays on the tile.
+  level(part, characteristic, reported, fallback) {
+    const service = this.services.get(part);
+    if (!service) return;
+    this.levels[part] = reported || this.levels[part] || service.getCharacteristic(characteristic).value || fallback;
+    service.updateCharacteristic(characteristic, this.levels[part]);
+  }
+
+  // Keeps a level that was chosen, and turns it into a change.
+  chosen(part, value, change) {
+    const level = Math.round(value);
+    if (level > 0) this.levels[part] = level;
+    return change(level);
   }
 
   bind(service, characteristic, change) {
     const target = service.getCharacteristic(characteristic);
     target.onGet(() => this.read(target, service));
-    if (change) target.onSet((value) => this.queue(change(value)));
+    if (change) target.onSet((value) => this.write(change(value)));
+  }
+
+  noResponse() {
+    return new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }
 
   offline() {
@@ -94,11 +131,14 @@ class Device {
   }
 
   read(target, service) {
-    if (this.offline(service)) {
-      throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
-    if (Date.now() - this.readAt > STALE_MS) this.refresh();
+    if (!this.known || Date.now() - this.readAt > STALE_MS) this.refresh();
+    if (!this.known || this.offline(service)) throw this.noResponse();
     return target.value;
+  }
+
+  write(change) {
+    if (!this.known) throw this.noResponse();
+    this.queue(change);
   }
 
   set(part, characteristic, value) {
@@ -108,51 +148,124 @@ class Device {
 
   // Apple Home writes a scene one value at a time, so wait a moment and send them together.
   queue(change) {
-    for (const [key, value] of Object.entries(change)) {
-      this.pending[key] = typeof value === 'object' ? { ...this.pending[key], ...value } : value;
-    }
-    this.flushing ??= sleep(this.platform.batchMs).then(() => {
-      const batch = this.pending;
-      this.pending = {};
-      this.flushing = undefined;
-      this.work = this.work.then(() => this.send(batch));
-      return this.work;
+    merge(this.incoming, change);
+    this.batching ??= sleep(this.platform.batchMs).then(() => {
+      this.waiting = supersede(this.waiting, this.incoming);
+      this.incoming = {};
+      this.batching = undefined;
+      this.wake?.();
+      if (this.draining) return;
+      this.draining = true;
+      this.drained = this.drain();
     });
   }
 
-  async send(batch) {
-    for (const [tool, args] of this.plan(batch)) {
-      const key = JSON.stringify([tool, args]);
-      // A command that wasn't confirmed is not sent again until the speaker has settled.
-      if (this.held.has(key)) continue;
-      try {
-        const result = await this.platform.client.call(tool, args);
-        if (result.confirmed === false) this.hold(key);
-        this.take(result);
-      } catch (error) {
-        this.platform.log.warn(`${this.name}: ${error.message}`);
-        this.hold(key);
+  // One command at a time. What is written meanwhile waits, and the newest value wins.
+  async drain() {
+    try {
+      while (!this.stopped && Object.keys(this.waiting).length) {
+        const keys = this.nextPart();
+        if (keys) await this.dispatch(keys);
+        else await this.woken();
       }
+    } finally {
+      this.draining = false;
     }
+  }
+
+  waitingParts() {
+    return PARTS.filter((keys) => keys.some((key) => key in this.waiting));
+  }
+
+  commandsFor(keys) {
+    return this.plan(Object.fromEntries(keys.filter((key) => key in this.waiting).map((key) => [key, this.waiting[key]])));
+  }
+
+  // Off goes first. After an unconfirmed command, off is the only thing sent until the speaker settles.
+  nextPart() {
+    const parts = this.waitingParts();
+    const off = parts.find((keys) => this.commandsFor(keys).some(quiets));
+    if (off) return off;
+    if (!this.cooling) return parts[0];
+    return parts.find((keys) => this.commandsFor(keys).every((command) => this.held.has(JSON.stringify(command))));
+  }
+
+  async dispatch(keys) {
+    const part = Object.fromEntries(keys.filter((key) => key in this.waiting).map((key) => [key, this.waiting[key]]));
+    for (const key of keys) delete this.waiting[key];
+    // Whether a sound is playing decides what switching it off means.
+    if (Object.values(part.tracks ?? {}).includes(false)) await this.refresh();
+    for (const command of this.plan(part)) await this.run(command);
     this.show();
   }
 
+  async run([tool, args]) {
+    const key = JSON.stringify([tool, args]);
+    if (this.held.has(key)) {
+      this.platform.log.warn(`${this.name}: ${tool} was not confirmed, so it is not sent again yet.`);
+      return;
+    }
+    try {
+      const result = await this.platform.client.call(tool, args);
+      this.unreachable = false;
+      if (result.confirmed === false) this.hold(key);
+      this.take(result, tool, args);
+    } catch (error) {
+      this.platform.log.warn(`${this.name}: ${error.message}`);
+      // A command that never reached Cribside can be asked for again at once.
+      if (!error.notSent) this.hold(key);
+    }
+  }
+
+  // Gives the speaker time to settle, then reads it before anything else is turned on.
   hold(key) {
-    const timer = setTimeout(() => {
-      this.held.delete(key);
-      this.refresh();
+    this.held.add(key);
+    this.cooling = true;
+    clearTimeout(this.cooldown);
+    const cooldown = setTimeout(async () => {
+      await this.refresh();
+      if (this.cooldown !== cooldown) return;
+      this.cooling = false;
+      this.held.clear();
+      this.settled();
+      if (this.unreachable) this.abandon();
+      this.wake?.();
     }, this.platform.settleMs);
-    timer.unref();
-    this.held.set(key, timer);
+    cooldown.unref();
+    this.cooldown = cooldown;
+  }
+
+  settled() {}
+
+  // Drops everything that would turn something on while the speaker is not answering.
+  abandon() {
+    for (const keys of this.waitingParts()) {
+      if (this.commandsFor(keys).some(quiets)) continue;
+      for (const key of keys) delete this.waiting[key];
+      this.platform.log.warn(`${this.name}: not answering, so the last change was not sent.`);
+    }
+  }
+
+  async woken() {
+    this.cooldown?.ref();
+    await new Promise((resolve) => {
+      this.wake = resolve;
+    });
+    this.wake = undefined;
+    this.cooldown?.unref();
   }
 
   async idle() {
-    await this.flushing;
-    await this.work;
+    while (this.batching || this.draining) {
+      await this.batching;
+      await this.drained;
+    }
   }
 
   stop() {
-    for (const timer of this.held.values()) clearTimeout(timer);
+    this.stopped = true;
+    clearTimeout(this.cooldown);
+    this.wake?.();
   }
 }
 
@@ -165,7 +278,7 @@ const SPEAKER_TILES = {
 };
 
 export function speakerRoom(name) {
-  return name.replace(/\s*sound( \+| and) light$/i, '');
+  return name.replace(/\s*sound(?: \+| and) light( \d+)?$/i, '$1');
 }
 
 export class SoundAndLight extends Device {
@@ -176,7 +289,7 @@ export class SoundAndLight extends Device {
   }
 
   tiles() {
-    const chosen = this.platform.config.tracks ?? FAVORITE_SOUNDS;
+    const chosen = Array.isArray(this.platform.config.tracks) ? this.platform.config.tracks : FAVORITE_SOUNDS;
     const sounds = chosen.filter((name) => this.available?.includes(name));
     return [
       { part: 'light', thing: 'Light' },
@@ -200,15 +313,19 @@ export class SoundAndLight extends Device {
   wire(part, service) {
     const { Characteristic } = this.hap;
     if (part === 'light') {
-      this.startDim(service);
+      this.startDim(part, service);
       this.bind(service, Characteristic.On, (on) => ({ light: { on } }));
-      this.bind(service, Characteristic.Brightness, (brightness) => ({ light: { brightness } }));
+      this.bind(service, Characteristic.Brightness, (value) =>
+        this.chosen('light', value, (brightness) => ({ light: { brightness } })),
+      );
       this.bind(service, Characteristic.Hue, (hue) => ({ light: { hue } }));
       this.bind(service, Characteristic.Saturation, (saturation) => ({ light: { saturation } }));
     } else if (part === 'sound') {
       // Apple Home has no volume slider, so the sound is a fan and its speed is the volume.
       this.bind(service, Characteristic.Active, (active) => ({ sound: { on: active === 1 } }));
-      this.bind(service, Characteristic.RotationSpeed, (volume) => ({ sound: { volume } }));
+      this.bind(service, Characteristic.RotationSpeed, (value) =>
+        this.chosen('sound', value, (volume) => ({ sound: { volume } })),
+      );
     } else if (part === 'clock') {
       this.bind(service, Characteristic.On, (clock) => ({ clock }));
     } else if (part === 'temperature') {
@@ -223,8 +340,9 @@ export class SoundAndLight extends Device {
 
   refresh() {
     this.reading ??= this.platform.client
-      .call('get_status', { device: this.name })
+      .call('get_status', { device: this.ref })
       .then((status) => {
+        this.known = true;
         this.unreachable = false;
         this.readAt = Date.now();
         this.state = status;
@@ -242,20 +360,37 @@ export class SoundAndLight extends Device {
     return this.reading;
   }
 
-  plan(batch) {
-    return planSpeaker(this.name, batch, this.state);
+  // Turning something on sends the level its tile shows, so it can't come on brighter or louder.
+  plan(change) {
+    let { light, sound } = change;
+    if (light && light.on !== false && light.brightness === undefined && this.state.light_on !== true) {
+      light = { ...light, brightness: this.levels.light };
+    }
+    const starts = sound?.on === true || Object.values(change.tracks ?? {}).includes(true);
+    if (starts && sound?.volume === undefined && this.state.volume === 0) {
+      sound = { ...sound, volume: this.levels.sound };
+    }
+    const state = { ...this.state, asked_track: this.asked };
+    return planSpeaker(this.ref, { ...change, ...(light && { light }), ...(sound && { sound }) }, state);
   }
 
-  take(result) {
+  take(result, tool, args) {
     this.state = result;
+    // A sound that wasn't confirmed may still start, so switching it off has to stop it.
+    if (tool === 'play_sound' || tool === 'stop_sound') {
+      this.asked = result.confirmed === false ? args.track : undefined;
+    }
+  }
+
+  settled() {
+    this.asked = undefined;
   }
 
   show() {
     const { Characteristic } = this.hap;
     const state = this.state;
     this.set('light', Characteristic.On, state.light_on);
-    // Off reads as 0. Keep the last level so the slider doesn't collapse.
-    this.set('light', Characteristic.Brightness, state.light_brightness || undefined);
+    this.level('light', Characteristic.Brightness, state.light_brightness, DIM);
     if (state.light_color) {
       const [hue, saturation] = hexToHs(state.light_color);
       this.set('light', Characteristic.Hue, hue);
@@ -268,7 +403,7 @@ export class SoundAndLight extends Device {
         this.set(part, Characteristic.On, state.sound_playing && part === `track:${state.track}`);
       }
     }
-    this.set('sound', Characteristic.RotationSpeed, state.volume);
+    this.level('sound', Characteristic.RotationSpeed, state.volume, QUIET_VOLUME);
     this.set('clock', Characteristic.On, state.clock_on);
     this.set('temperature', Characteristic.CurrentTemperature, state.temperature_c);
     this.set('humidity', Characteristic.CurrentRelativeHumidity, state.humidity);
@@ -283,6 +418,8 @@ const CAMERA_READINGS = [
 // Cribside can switch a camera's night light but cannot read it, so the tile shows the last change.
 export class NightLight extends Device {
   kind = 'camera';
+  // There is nothing to read about the light, so its tile takes changes at once.
+  known = true;
   readings = {};
 
   get room() {
@@ -315,21 +452,24 @@ export class NightLight extends Device {
     } else if (part === 'humidity') {
       this.bind(service, Characteristic.CurrentRelativeHumidity);
     } else {
-      this.startDim(service);
+      this.startDim(part, service);
       this.bind(service, Characteristic.On, (on) => ({ night: { on } }));
-      this.bind(service, Characteristic.Brightness, (brightness) => ({ night: { brightness } }));
+      this.bind(service, Characteristic.Brightness, (value) =>
+        this.chosen('camera-light', value, (brightness) => ({ night: { brightness } })),
+      );
       this.state = { on: service.getCharacteristic(Characteristic.On).value };
     }
   }
 
   offline(service) {
-    return this.silent && service !== this.services.get('camera-light');
+    const reading = CAMERA_READINGS.find(({ part }) => this.services.get(part) === service);
+    return Boolean(reading) && (this.silent || this.readings[reading.key] === undefined);
   }
 
   refresh() {
     if (this.covered) return Promise.resolve();
     this.reading ??= this.platform.client
-      .call('get_room', { device: this.name })
+      .call('get_room', { device: this.ref })
       .then((readings) => {
         this.silent = false;
         this.readAt = Date.now();
@@ -347,8 +487,9 @@ export class NightLight extends Device {
     return this.reading;
   }
 
-  plan(batch) {
-    return planNightLight(this.name, batch.night);
+  plan({ night }) {
+    const level = night.on === true && night.brightness === undefined ? { brightness: this.levels['camera-light'] } : {};
+    return planNightLight(this.ref, { ...night, ...level });
   }
 
   take(result) {
@@ -359,7 +500,7 @@ export class NightLight extends Device {
   show() {
     const { Characteristic } = this.hap;
     this.set('camera-light', Characteristic.On, this.state?.on);
-    this.set('camera-light', Characteristic.Brightness, this.state?.brightness);
+    this.level('camera-light', Characteristic.Brightness, this.state?.brightness, DIM);
     this.set('temperature', Characteristic.CurrentTemperature, this.readings.temperature_c);
     this.set('humidity', Characteristic.CurrentRelativeHumidity, this.readings.humidity);
   }

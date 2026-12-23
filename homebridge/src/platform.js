@@ -7,6 +7,9 @@ export const PLUGIN_NAME = 'homebridge-cribside';
 export const PLATFORM_NAME = 'Cribside';
 
 const KINDS = { sound_and_light: SoundAndLight, camera: NightLight };
+const CONTROLS = [
+  'On', 'Brightness', 'Hue', 'Saturation', 'Active', 'RotationSpeed', 'CurrentTemperature', 'CurrentRelativeHumidity',
+];
 
 export class CribsidePlatform {
   constructor(log, config, api, options = {}) {
@@ -20,22 +23,42 @@ export class CribsidePlatform {
     this.cached = new Map();
     this.devices = [];
     this.discovered = false;
+    this.pollMs = this.pollInterval();
     if (!config) return;
+    if (this.config.tracks !== undefined && !Array.isArray(this.config.tracks)) {
+      log.warn('"tracks" should be a list of sound names. Using the default four.');
+    }
     api.on('didFinishLaunching', () => {
-      this.ready = this.start();
+      this.ready = this.start().catch((error) => log.error(error.stack ?? error.message));
     });
     api.on('shutdown', () => this.stop());
   }
 
+  // Longer than Cribside's 60 idle seconds by default, so it lets go of the speaker between reads.
+  pollInterval() {
+    const seconds = Number(this.config.pollSeconds ?? 120);
+    if (!Number.isFinite(seconds)) this.log.warn('"pollSeconds" should be a number. Using 120.');
+    return Math.max(Number.isFinite(seconds) ? seconds : 120, 15) * 1000;
+  }
+
   configureAccessory(accessory) {
     this.cached.set(accessory.UUID, accessory);
+    // Until its device is found, a tile from last time shows No Response and takes no changes.
+    const { Characteristic, HapStatusError, HAPStatus } = this.api.hap;
+    const controls = new Set(CONTROLS.map((name) => Characteristic[name].UUID));
+    const fail = () => {
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    };
+    for (const service of accessory.services) {
+      for (const characteristic of service.characteristics) {
+        if (controls.has(characteristic.UUID)) characteristic.onGet(fail).onSet(fail);
+      }
+    }
   }
 
   async start() {
     await this.discover();
-    // Longer than Cribside's 60 idle seconds, so it lets go of the speaker between reads.
-    const seconds = Math.max(this.config.pollSeconds ?? 120, 15);
-    this.schedule(seconds * 1000);
+    this.schedule(this.pollMs);
   }
 
   // Looks again soon until the devices are found, then reads them at the polling interval.
@@ -52,45 +75,64 @@ export class CribsidePlatform {
   }
 
   async discover() {
-    let found;
+    let answer;
     try {
-      found = (await this.client.call('list_devices')).devices;
+      answer = await this.client.call('list_devices');
     } catch (error) {
       this.log.warn(error.message);
       return;
     }
-    // No device of a kind at all is more likely a hiccup than a removal, so keep those tiles.
-    const listed = new Set(found.map((device) => device.type));
-    for (const { context } of this.cached.values()) {
-      if (context.kind && !listed.has(context.kind)) found.push({ name: context.device, type: context.kind });
-    }
+    const found = this.match(answer);
     this.speakerRooms = new Set(
       found.filter(({ type }) => type === 'sound_and_light').map(({ name }) => speakerRoom(name)),
     );
-    const names = new Set();
-    for (const { name, type } of found) {
-      const Kind = KINDS[type];
-      if (!Kind) continue;
-      names.add(`${type}:${name}`);
-      const device = new Kind(this, name);
-      for (const accessory of this.cached.values()) {
-        const { context } = accessory;
-        if (context.kind === type && context.device === name && context.part) device.adopt(accessory);
-      }
+    // Tiles from the old grouped layout, and tiles of devices that are gone.
+    const claimed = new Set(found.flatMap(({ tiles }) => tiles));
+    const stale = [...this.cached.values()].filter((accessory) => !claimed.has(accessory));
+    for (const { name, type, id, tiles } of found) {
+      const device = new KINDS[type](this, name, id);
+      for (const accessory of tiles) device.adopt(accessory);
       this.devices.push(device);
       await device.refresh();
       device.sync();
     }
-    // Tiles from the old grouped layout, and tiles of devices that are gone.
-    const stale = [...this.cached.values()].filter(
-      ({ context }) => !context.part || !names.has(`${context.kind}:${context.device}`),
-    );
     if (stale.length) this.unregister(stale);
     this.discovered = true;
   }
 
+  // Pairs each device with the tiles it had last time.
+  match({ devices, partial }) {
+    const cached = [...this.cached.values()].filter(({ context }) => context.part && KINDS[context.kind]);
+    const found = devices
+      .filter(({ type }) => KINDS[type])
+      .map(({ name, type, id }) => {
+        const tiles = cached.filter(({ context }) => {
+          if (context.kind !== type) return false;
+          return id && context.id ? context.id === id : context.device === name;
+        });
+        // A device keeps the name its tiles were made with, so a rename doesn't replace them.
+        return { type, id, name: tiles[0]?.context.device ?? name, tiles };
+      });
+    const claimed = new Set(found.flatMap(({ tiles }) => tiles));
+    // A short list, or none at all of one kind, is more likely a hiccup than a removal.
+    const listed = new Set(devices.map(({ type }) => type));
+    const missing = new Map();
+    for (const accessory of cached) {
+      const { kind, device, id } = accessory.context;
+      if (claimed.has(accessory) || (!partial && listed.has(kind))) continue;
+      const key = JSON.stringify([kind, id ?? device]);
+      if (!missing.has(key)) missing.set(key, { type: kind, id, name: device, tiles: [] });
+      missing.get(key).tiles.push(accessory);
+    }
+    return [...found, ...missing.values()];
+  }
+
   register(accessories) {
     this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, accessories);
+  }
+
+  update(accessories) {
+    this.api.updatePlatformAccessories(accessories);
   }
 
   unregister(accessories) {

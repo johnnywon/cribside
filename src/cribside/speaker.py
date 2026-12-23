@@ -284,7 +284,10 @@ class Speaker:
                 command["volume"] = self._capped(volume, notes)
             if not state.get("is_on") and not state.get("no_color"):
                 command["brightness"] = 0.0  # powering on for sound must not light the room
-            return await self._send(transport, notes, **command)
+            result = await self._send(transport, notes, **command)
+            if track is None and result["confirmed"]:
+                result["sound_playing"] = True  # resumed; the track is not reported yet
+            return result
 
     @staticmethod
     def _match_track(wanted: str, tracks: list[str]) -> str:

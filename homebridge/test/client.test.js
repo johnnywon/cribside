@@ -53,3 +53,13 @@ test('passes on the reason when Cribside refuses', async (t) => {
 test('says when Cribside is not running', async () => {
   await assert.rejects(createClient('http://127.0.0.1:1/mcp').call('list_devices'), /Cribside is not reachable/);
 });
+
+test('marks a failure that happened before the command was sent', async () => {
+  await assert.rejects(createClient('http://127.0.0.1:1/mcp').call('stop_sound'), (error) => error.notSent === true);
+});
+
+test('does not mark a refused command as unsent', async (t) => {
+  const cribside = await fakeCribside(t, { isError: true, content: [{ type: 'text', text: 'It may not have been applied.' }] });
+
+  await assert.rejects(createClient(cribside.url).call('stop_sound'), (error) => !error.notSent);
+});

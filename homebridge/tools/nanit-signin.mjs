@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Signs in to Nanit for the homebridge-nanit-pro camera plugin and saves the token where it reads it.
-// Usage: node nanit-signin.mjs [--restart <LaunchAgent label>]
+// Usage: node nanit-signin.mjs [--storage <Homebridge folder>] [--restart <LaunchAgent label>]
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -39,22 +39,30 @@ function writePrivate(file, data) {
   fs.chmodSync(file, 0o600);
 }
 
+function readConfig(dir) {
+  const file = path.join(dir, 'config.json');
+  if (!fs.existsSync(file)) throw new Error(`There is no config.json in ${dir}. Create it first, or pass --storage.`);
+  return { file, config: JSON.parse(fs.readFileSync(file, 'utf8')) };
+}
+
 export function save(dir, { email, token }) {
-  const configFile = path.join(dir, 'config.json');
-  const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  const { file: configFile, config } = readConfig(dir);
 
   const tokenFile = path.join(dir, 'nanit-tokens.json');
   const tokens = fs.existsSync(tokenFile) ? JSON.parse(fs.readFileSync(tokenFile, 'utf8')) : {};
   writePrivate(tokenFile, { ...tokens, [`nanit_refresh_${email}`]: token });
 
   // Cloud streaming opens no ports on the network. The plugin's sign-in web page stays off.
+  const platforms = config.platforms ?? [];
+  const { password, ...kept } = platforms.find((platform) => platform.platform === 'NanitCamera') ?? {};
   writePrivate(configFile, {
     ...config,
     platforms: [
-      ...(config.platforms ?? []).filter((platform) => platform.platform !== 'NanitCamera'),
+      ...platforms.filter((platform) => platform.platform !== 'NanitCamera'),
       {
-        platform: 'NanitCamera',
         name: 'Nanit Cameras',
+        ...kept,
+        platform: 'NanitCamera',
         email,
         refreshToken: 'saved in nanit-tokens.json',
         streamMode: 'cloud',
@@ -64,24 +72,33 @@ export function save(dir, { email, token }) {
   });
 }
 
-function terminal() {
+// Checks there is somewhere to save before asking for anything.
+export async function signInAndSave({ dir, ask, fetch }) {
+  readConfig(dir);
+  save(dir, await signIn({ ask, fetch }));
+}
+
+export function terminal({ input = process.stdin, screen = process.stdout } = {}) {
   let muted = false;
   const output = new Writable({
     write(chunk, encoding, done) {
-      if (!muted) process.stdout.write(chunk, encoding);
+      if (!muted) screen.write(chunk, encoding);
       done();
     },
   });
-  const lines = readline.createInterface({ input: process.stdin, output, terminal: true });
+  // No history, so the up arrow can't bring a password back.
+  const lines = readline.createInterface({ input, output, terminal: true, historySize: 0 });
   lines.on('SIGINT', () => {
-    process.stdout.write('\nCancelled.\n');
+    screen.write('\nCancelled.\n');
     process.exit(130);
   });
   const ask = (question, { hidden = false } = {}) =>
     new Promise((resolve) => {
+      muted = false;
       lines.question(question, (answer) => {
-        muted = false;
-        if (hidden) process.stdout.write('\n');
+        if (hidden) screen.write('\n');
+        // Anything typed or pasted between questions stays off the screen.
+        muted = true;
         resolve(answer);
       });
       // The question is already on screen, so muting now hides only what is typed.
@@ -92,9 +109,11 @@ function terminal() {
 
 async function main() {
   if (!process.stdin.isTTY) throw new Error('Run this in a terminal.');
+  const storage = process.argv.indexOf('--storage');
+  const dir = storage > 0 ? process.argv[storage + 1] : path.join(os.homedir(), '.homebridge');
   const { ask, close } = terminal();
   try {
-    save(path.join(os.homedir(), '.homebridge'), await signIn({ ask }));
+    await signInAndSave({ dir, ask });
   } finally {
     close();
   }
