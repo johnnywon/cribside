@@ -44,7 +44,12 @@ In the Home app, tap +, Add Accessory, More options, choose the bridge and enter
 
 [homebridge-nanit-pro](https://github.com/GhostOnyx/homebridge-nanit-pro) adds the cameras. Install it next to this plugin. It needs `ffmpeg` on Homebridge's `PATH`.
 
-In cloud mode the plugin's temperature, humidity and motion tiles never get a value, and it cannot record. [This patch](patches/homebridge-nanit-pro-1.1.17.patch) removes them from version 1.1.17. Apply it with `patch -p1` in the installed package folder.
+Version 1.1.17 needs [this patch](patches/homebridge-nanit-pro-1.1.17.patch). Apply it with `patch -p1` in the installed package folder. It:
+
+- Fixes cloud video, which otherwise shows No Response.
+- Starts live view about two seconds sooner.
+- Logs why `ffmpeg` failed, without the token.
+- Removes the temperature, humidity, motion and recording features, which do not work in cloud mode.
 
 Then sign in to Nanit:
 

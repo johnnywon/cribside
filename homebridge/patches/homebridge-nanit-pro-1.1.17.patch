@@ -39,3 +39,74 @@ diff -ru a/src/camera.js b/src/camera.js
          }
      }
      setupSensors() {
+diff -ru a/src/localStreamingDelegate.js b/src/localStreamingDelegate.js
+--- a/src/localStreamingDelegate.js	2026-12-22 22:44:30
++++ b/src/localStreamingDelegate.js	2026-12-22 22:44:30
+@@ -282,7 +282,7 @@
+             const cloudUrl = `rtmps://media-secured.nanit.com/nanit/${this.babyUid}.${this.getAccessToken()}`;
+             const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
+             this.log.debug(`[${this.name}] Snapshot URL: rtmps://media-secured.nanit.com/nanit/[baby_uid].[token_redacted]`);
+-            ffmpegArgs = [...tlsArgs, '-timeout', '10000000', '-i', cloudUrl, '-frames:v', '1', '-f', 'image2', '-'];
++            ffmpegArgs = [...tlsArgs, '-rw_timeout', '10000000', '-i', cloudUrl, '-frames:v', '1', '-f', 'image2', '-'];
+         }
+         const ffmpeg = (0, child_process_1.spawn)(this.ffmpegPath, ffmpegArgs, { env: process.env });
+         let imageBuffer = Buffer.alloc(0);
+diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
+--- a/src/streamingDelegate.js	2026-12-22 22:44:30
++++ b/src/streamingDelegate.js	2026-12-22 22:44:30
+@@ -3,6 +3,16 @@
+ exports.NanitStreamingDelegate = void 0;
+ const child_process_1 = require("child_process");
+ const opusRtpRelay_1 = require("./opusRtpRelay");
++// ffmpeg's errors are otherwise only visible with debug logging, which prints the token.
++function reportFailure(log, name, what, ffmpeg) {
++    let text = '';
++    ffmpeg.stderr.on('data', (data) => { text += data; if (text.length > 8000) text = text.slice(text.indexOf('\n', text.length - 8000) + 1); });
++    ffmpeg.on('close', (code) => {
++        if (!code || ffmpeg.killed) return;
++        const reason = text.replace(/nanit\/[^\s'"]+/g, 'nanit/[redacted]').replace(/[A-Za-z0-9_+\/-]{24,}[A-Za-z0-9_.+\/=-]*/g, '[redacted]');
++        log.warn(`[${name}] ${what} failed, ffmpeg exit ${code}: ${reason.trim().split('\n').slice(-3).join(' | ')}`);
++    });
++}
+ class NanitStreamingDelegate {
+     hap;
+     log;
+@@ -30,7 +40,7 @@
+         const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
+         const ffmpegArgs = [
+             ...tlsArgs,
+-            '-timeout', '10000000',
++            '-rw_timeout', '10000000',
+             '-i', streamUrl,
+             '-frames:v', '1',
+             '-f', 'image2',
+@@ -38,6 +48,7 @@
+         ];
+         this.log.debug(`[${this.name}] Snapshot URL: rtmps://media-secured.nanit.com/nanit/[baby_uid].[token_redacted]`);
+         const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
++        reportFailure(this.log, this.name, 'Snapshot', ffmpeg);
+         let imageBuffer = Buffer.alloc(0);
+         const snapshotTimeout = setTimeout(() => {
+             this.log.warn(`[${this.name}] Snapshot timed out, killing ffmpeg`);
+@@ -139,9 +150,11 @@
+             }
+             this.log.debug(`[${this.name}] Opus audio via timestamp relay (${audioClockKhz} kHz clock)`);
+             const ffmpegArgs = [
+-                '-re',
+                 ...tlsArgs,
+-                '-timeout', '10000000',
++                '-rw_timeout', '10000000',
++                // Probe briefly and do not throttle a live input, so live view starts sooner.
++                '-analyzeduration', '1000000',
++                '-probesize', '500000',
+                 '-i', streamUrl,
+                 '-map', '0:v',
+                 '-vcodec', 'libx264',
+@@ -173,6 +186,7 @@
+             ];
+             this.log.debug(`[${this.name}] FFmpeg command starting (URL redacted for security)`);
+             const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
++            reportFailure(this.log, this.name, 'Live view', ffmpeg);
+             session.process = ffmpeg;
+             ffmpeg.stderr.on('data', (data) => {
+                 const message = data.toString().trim();
