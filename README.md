@@ -6,10 +6,6 @@ Unofficial and not affiliated with or endorsed by Nanit. It uses Nanit's private
 
 **This is not a baby monitor.** Keep using the Nanit app for watching and alerts.
 
-## Status
-
-The 45 tests run against a fake cloud and a fake speaker. On a real Sound + Light I have checked the device list, status reads and one control command. Playing, stopping and light commands have not been checked on a real device.
-
 ## Install
 
 You need a Mac or Linux machine that stays on, ideally on the same Wi-Fi as the Sound + Light. Away from that network it still works, through Nanit's cloud.
