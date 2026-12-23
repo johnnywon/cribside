@@ -40,6 +40,18 @@ Add the platform to the Homebridge `config.json`:
 
 In the Home app, tap +, Add Accessory, More options, choose the bridge and enter the code Homebridge prints.
 
+## Video
+
+[homebridge-nanit-pro](https://github.com/GhostOnyx/homebridge-nanit-pro) adds the cameras. Install it next to this plugin. It needs `ffmpeg` on Homebridge's `PATH`. Then sign in to Nanit:
+
+```bash
+node tools/nanit-signin.mjs
+```
+
+The script saves the token to `~/.homebridge/nanit-tokens.json` and sets the plugin up with cloud streaming and its sign-in web page off. Restart Homebridge.
+
+On macOS, allow `ffmpeg` in System Settings, Privacy & Security, Local Network.
+
 ## Commands
 
 Changes that arrive within half a second are sent together. A command the speaker doesn't confirm is not sent again for 30 seconds.
