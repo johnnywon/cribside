@@ -69,6 +69,10 @@ Edit `~/.config/cribside/config.toml`, then run `cribside service install` again
 - `[nicknames]` gives devices names you'd actually say.
 - `[speaker_ips]` fixes a speaker's address if it isn't found on Wi-Fi.
 
+## Apple Home
+
+The [Homebridge plugin](homebridge/README.md) adds the Sound + Light and night lights to Apple Home.
+
 ## Claude on your phone
 
 The phone reaches the server through Cloudflare, which handles the sign-in. The server checks that sign-in again itself.
