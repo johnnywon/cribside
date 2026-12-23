@@ -150,3 +150,8 @@ async def test_bad_light_requests(nursery, speaker, arguments):
     with pytest.raises(CribsideError):
         await nursery.invoke("set_light", arguments)
     assert not speaker.commands
+
+
+async def test_resuming_the_last_track_reports_sound_playing(nursery, speaker):
+    result = await nursery.invoke("play_sound", {})
+    assert result["confirmed"] and result["sound_playing"] is True

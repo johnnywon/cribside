@@ -15,4 +15,5 @@ A local MCP server that controls a Nanit Sound + Light and camera night light, a
 
 ```
 uv run pytest && uv run ruff check .
+(cd homebridge && npm test)
 ```

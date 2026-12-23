@@ -1,0 +1,222 @@
+diff -ru a/src/camera.js b/src/camera.js
+--- a/src/camera.js
++++ b/src/camera.js
+@@ -31,7 +31,7 @@
+             .setCharacteristic(this.hap.Characteristic.Model, 'Nanit Camera')
+             .setCharacteristic(this.hap.Characteristic.SerialNumber, baby.camera?.uid || baby.uid)
+             .setCharacteristic(this.hap.Characteristic.FirmwareRevision, '1.0.0');
+-        this.setupSensors();
++        this.removeEmptySensors();
+         this.setupCamera();
+     }
+     setupCamera() {
+@@ -101,13 +101,6 @@
+                     ],
+                 },
+             },
+-            recording: {
+-                options: RECORDING_OPTIONS,
+-                delegate: this.recordingDelegate,
+-            },
+-            sensors: {
+-                motion: this.motionService,
+-            },
+         };
+         this.cameraController = new this.hap.CameraController(options);
+         this.streamingDelegate.controller = this.cameraController;
+@@ -123,6 +116,14 @@
+         this.accessory.configureController(this.cameraController);
+         if (this.streamingDelegate.startSensorPolling) {
+             this.streamingDelegate.startSensorPolling();
++        }
++    }
++    // Cloud mode has no temperature, humidity or motion readings, and cannot record.
++    removeEmptySensors() {
++        const { TemperatureSensor, HumiditySensor, MotionSensor } = this.hap.Service;
++        for (const type of [TemperatureSensor, HumiditySensor, MotionSensor]) {
++            const service = this.accessory.getService(type);
++            if (service) this.accessory.removeService(service);
+         }
+     }
+     setupSensors() {
+diff -ru a/src/localStreamingDelegate.js b/src/localStreamingDelegate.js
+--- a/src/localStreamingDelegate.js
++++ b/src/localStreamingDelegate.js
+@@ -282,7 +282,7 @@
+             const cloudUrl = `rtmps://media-secured.nanit.com/nanit/${this.babyUid}.${this.getAccessToken()}`;
+             const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
+             this.log.debug(`[${this.name}] Snapshot URL: rtmps://media-secured.nanit.com/nanit/[baby_uid].[token_redacted]`);
+-            ffmpegArgs = [...tlsArgs, '-timeout', '10000000', '-i', cloudUrl, '-frames:v', '1', '-f', 'image2', '-'];
++            ffmpegArgs = [...tlsArgs, '-rw_timeout', '10000000', '-i', cloudUrl, '-frames:v', '1', '-f', 'image2', '-'];
+         }
+         const ffmpeg = (0, child_process_1.spawn)(this.ffmpegPath, ffmpegArgs, { env: process.env });
+         let imageBuffer = Buffer.alloc(0);
+diff -ru a/src/platform.js b/src/platform.js
+--- a/src/platform.js
++++ b/src/platform.js
+@@ -6,6 +6,8 @@
+ const settings_1 = require("./settings");
+ const camera_1 = require("./camera");
+ const { startAuthServer } = require("./authServer");
++// Nanit turning the token down, as opposed to not being reachable.
++const refused = (error) => /^Token refresh failed: 4(00|01|03|04)\b/.test(error.message);
+ class NanitPlatform {
+     log;
+     config;
+@@ -43,13 +45,21 @@
+         this.api.on('shutdown', () => this.shutdown());
+         this.api.on('didFinishLaunching', () => {
+             this.log.debug('Finished launching, starting authentication');
+-            this.authenticate().then(() => {
++            // The network may not be up yet after a restart, so keep trying unless the token is refused.
++            const start = (wait) => this.authenticate().then(() => {
+                 this.discoverCameras();
+                 this.startRefreshIntervals();
+             }).catch(err => {
++                if (err.temporary) {
++                    if (this.stopped) return;
++                    this.log.warn(`Nanit is not reachable yet. Trying again in ${wait / 1000} seconds.`);
++                    this.startTimer = setTimeout(() => start(Math.min(wait * 2, 300000)), wait);
++                    return;
++                }
+                 this.log.error('Initial authentication failed — plugin will not function until credentials are fixed.');
+                 this.log.error('Run "npx nanit-auth" to get a fresh refresh token, update config, and restart Homebridge.');
+             });
++            start(10000);
+         });
+     }
+     configureAccessory(accessory) {
+@@ -71,6 +81,10 @@
+                     return;
+                 }
+                 catch (error) {
++                    if (!refused(error)) {
++                        error.temporary = true;
++                        throw error;
++                    }
+                     this.log.warn('Refresh token failed:', error);
+                 }
+             }
+@@ -212,8 +226,9 @@
+                 return;
+             }
+             this.log.debug('Auto-refreshing token');
+-            this.refreshAccessToken().catch(err => {
++            this.refreshAccessToken().then(() => { this.authFailures = 0; }).catch(err => {
+                 this.log.error('Auto token refresh failed:', err);
++                if (!refused(err)) return;
+                 this.authFailures++;
+                 if (this.authFailures >= 3) {
+                     this.authDisabled = true;
+@@ -285,6 +300,8 @@
+     }
+     shutdown() {
+         this.log.info('Shutting down Nanit platform');
++        this.stopped = true;
++        clearTimeout(this.startTimer);
+         if (this.refreshInterval) {
+             clearInterval(this.refreshInterval);
+             this.refreshInterval = undefined;
+diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
+--- a/src/streamingDelegate.js
++++ b/src/streamingDelegate.js
+@@ -3,6 +3,19 @@
+ exports.NanitStreamingDelegate = void 0;
+ const child_process_1 = require("child_process");
+ const opusRtpRelay_1 = require("./opusRtpRelay");
++const redact = (text) => text.replace(/nanit\/[^\s'"]+/g, 'nanit/[redacted]').replace(/[A-Za-z0-9_+\/-]{24,}[A-Za-z0-9_.+\/=-]*/g, '[redacted]');
++// ffmpeg's errors are otherwise only visible with debug logging. Stopping live view kills
++// ffmpeg, and a killed thumbnail means it ran out of time.
++function reportFailure(log, name, what, ffmpeg) {
++    let text = '';
++    ffmpeg.stderr.on('data', (data) => { text = (text + data).slice(-8000); });
++    ffmpeg.on('close', (code) => {
++        const live = what === 'Live view';
++        if (live ? ffmpeg.killed : !code && !ffmpeg.killed) return;
++        const reason = redact(text).trim().split(/[\r\n]+/).slice(-3).join(' | ');
++        log.warn(`[${name}] ${what} ${live && !code ? 'ended on its own' : 'failed'}, ffmpeg exit ${code}: ${reason}`);
++    });
++}
+ class NanitStreamingDelegate {
+     hap;
+     log;
+@@ -29,8 +42,12 @@
+         const streamUrl = this.getStreamUrl();
+         const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
+         const ffmpegArgs = [
++            '-hide_banner',
+             ...tlsArgs,
+-            '-timeout', '10000000',
++            '-rw_timeout', '10000000',
++            // The default 5 second probe leaves too little of Apple Home's thumbnail time limit.
++            '-analyzeduration', '1000000',
++            '-probesize', '500000',
+             '-i', streamUrl,
+             '-frames:v', '1',
+             '-f', 'image2',
+@@ -38,6 +55,7 @@
+         ];
+         this.log.debug(`[${this.name}] Snapshot URL: rtmps://media-secured.nanit.com/nanit/[baby_uid].[token_redacted]`);
+         const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
++        reportFailure(this.log, this.name, 'Snapshot', ffmpeg);
+         let imageBuffer = Buffer.alloc(0);
+         const snapshotTimeout = setTimeout(() => {
+             this.log.warn(`[${this.name}] Snapshot timed out, killing ffmpeg`);
+@@ -138,10 +156,22 @@
+                 return;
+             }
+             this.log.debug(`[${this.name}] Opus audio via timestamp relay (${audioClockKhz} kHz clock)`);
++            // HomeKit may have given up while the audio relay was starting.
++            if (this.sessions.get(sessionId) !== session) {
++                session.opusRelay.close();
++                callback();
++                return;
++            }
++            const host = target.includes(':') ? `[${target}]` : target;
+             const ffmpegArgs = [
+-                '-re',
++                '-hide_banner',
++                '-loglevel', 'warning',
++                '-nostats',
+                 ...tlsArgs,
+-                '-timeout', '10000000',
++                '-rw_timeout', '10000000',
++                // Probe briefly and do not throttle a live input, so live view starts sooner.
++                '-analyzeduration', '1000000',
++                '-probesize', '500000',
+                 '-i', streamUrl,
+                 '-map', '0:v',
+                 '-vcodec', 'libx264',
+@@ -157,7 +187,7 @@
+                 '-f', 'rtp',
+                 '-srtp_out_suite', 'AES_CM_128_HMAC_SHA1_80',
+                 '-srtp_out_params', videoSrtpKey,
+-                `srtp://${target}:${videoPort}?rtcpport=${videoPort}&pkt_size=1316`,
++                `srtp://${host}:${videoPort}?rtcpport=${videoPort}&pkt_size=1316`,
+                 '-map', '0:a?',
+                 '-acodec', 'libopus',
+                 '-af', 'aresample=16000',
+@@ -173,9 +203,10 @@
+             ];
+             this.log.debug(`[${this.name}] FFmpeg command starting (URL redacted for security)`);
+             const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
++            reportFailure(this.log, this.name, 'Live view', ffmpeg);
+             session.process = ffmpeg;
+             ffmpeg.stderr.on('data', (data) => {
+-                const message = data.toString().trim();
++                const message = redact(data.toString()).trim();
+                 if (message) this.log.debug(`[${this.name}] FFmpeg: ${message}`);
+             });
+             ffmpeg.on('error', (error) => {
+@@ -184,6 +215,11 @@
+             ffmpeg.on('close', () => {
+                 if (session.opusRelay) { session.opusRelay.close(); session.opusRelay = null; }
+                 this.log.info(`[${this.name}] Video stream stopped`);
++                // Without this, Apple Home keeps showing the last frame as if it were live.
++                if (!ffmpeg.killed && this.sessions.get(sessionId) === session) {
++                    this.sessions.delete(sessionId);
++                    this.controller?.forceStopStreamingSession(sessionId);
++                }
+             });
+             callback();
+         }

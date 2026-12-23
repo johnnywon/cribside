@@ -162,3 +162,26 @@ def test_discovery_only_accepts_this_speaker_at_home():
 def test_command_line_arguments():
     parsed = parse_arguments(["volume=20", "on=false", "track=White Noise", "color=#ffaa00"])
     assert parsed == {"volume": 20, "on": False, "track": "White Noise", "color": "#ffaa00"}
+
+
+async def test_each_device_has_an_id_that_survives_a_rename(nursery, cloud, speaker):
+    listed = (await nursery.invoke("list_devices", {}))["devices"]
+    speaker_id, camera_id = (d["id"] for d in listed)
+    assert speaker_id != camera_id and "S1" not in speaker_id
+    cloud.speakers[0]["name"] = "Den"
+    assert (await nursery.invoke("list_devices", {}))["devices"][0]["id"] == speaker_id
+    assert (await nursery.invoke("get_status", {"device": speaker_id}))["device"] == "Den"
+
+
+async def test_a_failed_speaker_list_renames_and_removes_nothing(make, cloud, speaker):
+    cloud.speakers.append({"uid": "S2", "name": "Den"})
+    nursery = make()
+    before = await nursery.invoke("list_devices", {})
+    assert "partial" not in before
+    cloud.speakers_down = True
+    during = await nursery.invoke("list_devices", {})
+    assert during["partial"] is True
+    assert during["devices"] == before["devices"]
+    fresh = await make().invoke("list_devices", {})
+    assert fresh["partial"] is True
+    assert fresh["devices"][0]["id"] == before["devices"][0]["id"]

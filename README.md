@@ -6,10 +6,6 @@ Unofficial and not affiliated with or endorsed by Nanit. It uses Nanit's private
 
 **This is not a baby monitor.** Keep using the Nanit app for watching and alerts.
 
-## Status
-
-The 45 tests run against a fake cloud and a fake speaker. On a real Sound + Light I have checked the device list, status reads and one control command. Playing, stopping and light commands have not been checked on a real device.
-
 ## Install
 
 You need a Mac or Linux machine that stays on, ideally on the same Wi-Fi as the Sound + Light. Away from that network it still works, through Nanit's cloud.
@@ -72,6 +68,10 @@ Edit `~/.config/cribside/config.toml`, then run `cribside service install` again
 - `max_volume` is 50. A percentage doesn't tell you how loud it is, so check with a sound meter at the crib.
 - `[nicknames]` gives devices names you'd actually say.
 - `[speaker_ips]` fixes a speaker's address if it isn't found on Wi-Fi.
+
+## Apple Home
+
+The [Homebridge plugin](homebridge/README.md) adds the Sound + Light and night lights to Apple Home.
 
 ## Claude on your phone
 
