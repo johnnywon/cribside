@@ -47,7 +47,7 @@ In the Home app, tap +, Add Accessory, More options, choose the bridge and enter
 Version 1.1.17 needs [this patch](patches/homebridge-nanit-pro-1.1.17.patch). Apply it with `patch -p1` in the installed package folder. It:
 
 - Fixes cloud video, which otherwise shows No Response.
-- Starts live view about two seconds sooner.
+- Gets thumbnails and live view about three seconds sooner, so Home gives up less often.
 - Logs why `ffmpeg` failed, without the token.
 - Removes the temperature, humidity, motion and recording features, which do not work in cloud mode.
 

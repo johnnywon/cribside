@@ -40,8 +40,8 @@ diff -ru a/src/camera.js b/src/camera.js
      }
      setupSensors() {
 diff -ru a/src/localStreamingDelegate.js b/src/localStreamingDelegate.js
---- a/src/localStreamingDelegate.js	2026-12-22 22:44:30
-+++ b/src/localStreamingDelegate.js	2026-12-22 22:44:30
+--- a/src/localStreamingDelegate.js	2026-12-22 23:05:41
++++ b/src/localStreamingDelegate.js	2026-12-22 23:05:41
 @@ -282,7 +282,7 @@
              const cloudUrl = `rtmps://media-secured.nanit.com/nanit/${this.babyUid}.${this.getAccessToken()}`;
              const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
@@ -52,9 +52,9 @@ diff -ru a/src/localStreamingDelegate.js b/src/localStreamingDelegate.js
          const ffmpeg = (0, child_process_1.spawn)(this.ffmpegPath, ffmpegArgs, { env: process.env });
          let imageBuffer = Buffer.alloc(0);
 diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
---- a/src/streamingDelegate.js	2026-12-22 22:44:30
-+++ b/src/streamingDelegate.js	2026-12-22 22:44:30
-@@ -3,6 +3,16 @@
+--- a/src/streamingDelegate.js	2026-12-22 23:05:41
++++ b/src/streamingDelegate.js	2026-12-22 23:05:41
+@@ -3,6 +3,17 @@
  exports.NanitStreamingDelegate = void 0;
  const child_process_1 = require("child_process");
  const opusRtpRelay_1 = require("./opusRtpRelay");
@@ -63,7 +63,8 @@ diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
 +    let text = '';
 +    ffmpeg.stderr.on('data', (data) => { text += data; if (text.length > 8000) text = text.slice(text.indexOf('\n', text.length - 8000) + 1); });
 +    ffmpeg.on('close', (code) => {
-+        if (!code || ffmpeg.killed) return;
++        // Stopping live view kills ffmpeg. A killed thumbnail means it ran out of time.
++        if (what === 'Snapshot' ? !code && !ffmpeg.killed : !code || ffmpeg.killed) return;
 +        const reason = text.replace(/nanit\/[^\s'"]+/g, 'nanit/[redacted]').replace(/[A-Za-z0-9_+\/-]{24,}[A-Za-z0-9_.+\/=-]*/g, '[redacted]');
 +        log.warn(`[${name}] ${what} failed, ffmpeg exit ${code}: ${reason.trim().split('\n').slice(-3).join(' | ')}`);
 +    });
@@ -71,16 +72,21 @@ diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
  class NanitStreamingDelegate {
      hap;
      log;
-@@ -30,7 +40,7 @@
+@@ -29,8 +40,12 @@
+         const streamUrl = this.getStreamUrl();
          const tlsArgs = this.allowInsecureTls ? ['-tls_verify', '0'] : [];
          const ffmpegArgs = [
++            '-hide_banner',
              ...tlsArgs,
 -            '-timeout', '10000000',
 +            '-rw_timeout', '10000000',
++            // The default 5 second probe leaves too little of Apple Home's thumbnail time limit.
++            '-analyzeduration', '1000000',
++            '-probesize', '500000',
              '-i', streamUrl,
              '-frames:v', '1',
              '-f', 'image2',
-@@ -38,6 +48,7 @@
+@@ -38,6 +53,7 @@
          ];
          this.log.debug(`[${this.name}] Snapshot URL: rtmps://media-secured.nanit.com/nanit/[baby_uid].[token_redacted]`);
          const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
@@ -88,7 +94,7 @@ diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
          let imageBuffer = Buffer.alloc(0);
          const snapshotTimeout = setTimeout(() => {
              this.log.warn(`[${this.name}] Snapshot timed out, killing ffmpeg`);
-@@ -139,9 +150,11 @@
+@@ -139,9 +155,11 @@
              }
              this.log.debug(`[${this.name}] Opus audio via timestamp relay (${audioClockKhz} kHz clock)`);
              const ffmpegArgs = [
@@ -102,7 +108,7 @@ diff -ru a/src/streamingDelegate.js b/src/streamingDelegate.js
                  '-i', streamUrl,
                  '-map', '0:v',
                  '-vcodec', 'libx264',
-@@ -173,6 +186,7 @@
+@@ -173,6 +191,7 @@
              ];
              this.log.debug(`[${this.name}] FFmpeg command starting (URL redacted for security)`);
              const ffmpeg = (0, child_process_1.spawn)('ffmpeg', ffmpegArgs, { env: process.env });
