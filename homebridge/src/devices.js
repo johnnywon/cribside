@@ -7,7 +7,7 @@ const DIM = 30;
 const QUIET_VOLUME = 10;
 const FAVORITE_SOUNDS = ['Rain', 'White Noise', 'Waves', 'Lullaby'];
 // The parts of a change that become separate Cribside commands.
-const PARTS = [['sound', 'tracks', 'clock'], ['light'], ['night']];
+const PARTS = [['sound', 'tracks', 'clock'], ['volume'], ['light'], ['night']];
 
 const quiets = ([tool, args]) =>
   tool === 'stop_sound' || ((tool === 'set_light' || tool === 'set_night_light') && args.on === false);
@@ -112,7 +112,7 @@ class Device {
   // Keeps a level that was chosen, and turns it into a change.
   chosen(part, value, change) {
     const level = Math.round(value);
-    if (level > 0) this.levels[part] = level;
+    if (level > 0 && this.known) this.levels[part] = level;
     return change(level);
   }
 
@@ -164,6 +164,8 @@ class Device {
   async drain() {
     try {
       while (!this.stopped && Object.keys(this.waiting).length) {
+        // A change that is still arriving may replace what is waiting.
+        if (this.batching) await this.batching;
         const keys = this.nextPart();
         if (keys) await this.dispatch(keys);
         else await this.woken();

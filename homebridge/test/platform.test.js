@@ -548,3 +548,114 @@ test('a waiting change is dropped when the speaker still does not answer', async
 
   assert.equal(sent(cribside, 'play_sound').length, 0);
 });
+
+// A command that stays on its way until release() is called, so later changes have to wait.
+function slow(tool) {
+  const gate = {};
+  gate.cribside = fakeCribside({
+    [tool]: (self) => new Promise((resolve) => {
+      gate.release = () => resolve({ confirmed: true, ...self.state });
+    }),
+  });
+  return gate;
+}
+const written = async (...args) => {
+  await set(...args);
+  await sleep(40);
+};
+
+test('a change refused before the speaker was read is not used later', async (t) => {
+  let up = false;
+  const cribside = fakeCribside({
+    get_status: (self) => (up ? { confirmed: true, ...self.state } : Promise.reject(new Error('offline'))),
+  });
+  const home = await launch(t, { cribside });
+  const light = home.tile('Nursery Light');
+
+  await assert.rejects(set(light, home.Characteristic.Brightness, 100));
+  up = true;
+  await home.platform.refresh();
+  await set(light, home.Characteristic.On, true);
+  await home.platform.idle();
+
+  assert.deepEqual(sent(cribside, 'set_light'), [{ device: SPEAKER, on: true, brightness: 30 }]);
+});
+
+test('a volume chosen just before switching off is still set', async (t) => {
+  const gate = slow('set_light');
+  Object.assign(gate.cribside.state, { sound_playing: true, track: 'Rain', volume: 50 });
+  const home = await launch(t, { cribside: gate.cribside });
+  const sound = home.tile('Nursery Sound');
+
+  await written(home.tile('Nursery Light'), home.Characteristic.On, false);
+  await written(sound, home.Characteristic.RotationSpeed, 10);
+  await written(sound, home.Characteristic.Active, 0);
+  gate.release();
+  await home.platform.idle();
+
+  assert.deepEqual(gate.cribside.commands().slice(1), [
+    ['stop_sound', { device: SPEAKER }],
+    ['set_device', { device: SPEAKER, volume: 10 }],
+  ]);
+});
+
+test('switching the sound on cancels a sound that is waiting to be switched off', async (t) => {
+  const gate = slow('set_light');
+  Object.assign(gate.cribside.state, { sound_playing: true, track: 'Rain' });
+  const home = await launch(t, { cribside: gate.cribside });
+
+  await written(home.tile('Nursery Light'), home.Characteristic.On, false);
+  await written(home.tile('Nursery Rain'), home.Characteristic.On, false);
+  await written(home.tile('Nursery Sound'), home.Characteristic.Active, 1);
+  gate.release();
+  await home.platform.idle();
+
+  assert.deepEqual(sent(gate.cribside, 'stop_sound'), []);
+  assert.equal(sent(gate.cribside, 'play_sound').length, 1);
+});
+
+test('a brightness set after a waiting off turns the light on', async (t) => {
+  const gate = slow('stop_sound');
+  const home = await launch(t, { cribside: gate.cribside });
+  const light = home.tile('Nursery Light');
+
+  await written(home.tile('Nursery Sound'), home.Characteristic.Active, 0);
+  await written(light, home.Characteristic.On, false);
+  await written(light, home.Characteristic.Brightness, 50);
+  gate.release();
+  await home.platform.idle();
+
+  assert.deepEqual(sent(gate.cribside, 'set_light'), [{ device: SPEAKER, on: true, brightness: 50 }]);
+});
+
+test('an off written before the waiting change goes out replaces it', async (t) => {
+  const gate = slow('set_light');
+  const home = await launch(t, { cribside: gate.cribside });
+
+  await written(home.tile('Nursery Light'), home.Characteristic.On, false);
+  await written(home.tile('Nursery Rain'), home.Characteristic.On, true);
+  await set(home.tile('Nursery Sound'), home.Characteristic.Active, 0);
+  gate.release();
+  await home.platform.idle();
+
+  assert.deepEqual(sent(gate.cribside, 'play_sound'), []);
+  assert.equal(sent(gate.cribside, 'stop_sound').length, 1);
+});
+
+test('older tiles are left alone until the full device list can match them', async (t) => {
+  let partial = true;
+  const cribside = fakeCribside({
+    list_devices: () => (partial
+      ? { devices: [speaker('Kid Sound + Light', 'aaa111')], partial: true }
+      : { devices: [speaker(SPEAKER, 'aaa111')] }),
+  });
+  const context = { kind: 'sound_and_light', device: SPEAKER, part: 'light' };
+  const home = await launch(t, { cribside, cached: [saved('Nursery Light', context)] });
+  assert.deepEqual([names(home.added), names(home.removed)], [[], []]);
+
+  partial = false;
+  await sleep(150);
+
+  assert.equal(home.find('Kid Light'), undefined);
+  assert.equal(home.find('Nursery Light').context.id, 'aaa111');
+});

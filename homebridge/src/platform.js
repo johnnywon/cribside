@@ -82,6 +82,10 @@ export class CribsidePlatform {
       this.log.warn(error.message);
       return;
     }
+    if (answer.partial && this.unmatchedByName(answer.devices)) {
+      this.log.warn('Nanit sent a short device list. Looking again before any tile changes.');
+      return;
+    }
     const found = this.match(answer);
     this.speakerRooms = new Set(
       found.filter(({ type }) => type === 'sound_and_light').map(({ name }) => speakerRoom(name)),
@@ -98,6 +102,15 @@ export class CribsidePlatform {
     }
     if (stale.length) this.unregister(stale);
     this.discovered = true;
+  }
+
+  // Whether a tile from before devices had ids has no device of its name in the list.
+  unmatchedByName(devices) {
+    return [...this.cached.values()].some(
+      ({ context }) =>
+        context.part && KINDS[context.kind] && !context.id &&
+        !devices.some(({ type, name }) => type === context.kind && name === context.device),
+    );
   }
 
   // Pairs each device with the tiles it had last time.

@@ -39,29 +39,40 @@ export function supersede(waiting, change) {
   if (change.clock !== undefined) next.clock = change.clock;
   for (const key of ['light', 'night']) {
     if (!change[key]) continue;
-    const kept = turnsOff(change[key]) ? {} : { ...next[key] };
-    if (change[key].on === true) {
-      delete kept.on;
-      if (kept.brightness === 0) delete kept.brightness;
-    }
+    const off = turnsOff(change[key]);
+    const kept = off ? {} : { ...next[key] };
+    // Anything else written about a light that is waiting to go off turns it on again.
+    if (!off && kept.on === false) delete kept.on;
+    if (!off && kept.brightness === 0) delete kept.brightness;
     next[key] = { ...kept, ...change[key] };
   }
-  const { sound, tracks } = change;
+  const { tracks } = change;
+  // A volume of 0 means off.
+  const sound = change.sound?.volume === 0 ? { on: false } : change.sound;
   if (!sound && !tracks) return next;
-  const off = sound?.on === false || sound?.volume === 0;
+  const off = sound?.on === false;
   const chose = Object.values(tracks ?? {}).includes(true);
+  const on = chose || sound?.on === true;
+  // A volume chosen before switching off still holds.
+  const earlier = waiting.volume ?? (waiting.sound?.volume || undefined);
+  const older = off ? [] : Object.entries(next.tracks ?? {}).filter(([, wanted]) => !(chose && wanted) && !(on && !wanted));
   const kept = off ? {} : { ...next.sound };
-  if (chose || sound?.on === true) {
-    delete kept.on;
-    if (kept.volume === 0) delete kept.volume;
-  }
-  next.sound = { ...kept, ...sound };
-  const older = off ? [] : Object.entries(next.tracks ?? {}).filter(([, on]) => !(chose && on));
+  if (on) delete kept.on;
+  if (on && kept.volume === 0) delete kept.volume;
+  next.sound = { ...(on && earlier && { volume: earlier }), ...kept, ...sound };
   next.tracks = { ...Object.fromEntries(older), ...tracks };
+  delete next.volume;
+  // Around an off, the volume is set on its own.
+  const apart = !on && (waiting.volume !== undefined || waiting.sound?.on === false || (earlier && next.sound.on === false));
+  const level = apart ? sound?.volume || earlier : undefined;
+  if (level) {
+    next.volume = level;
+    delete next.sound.volume;
+  }
   return next;
 }
 
-export function planSpeaker(device, { light = {}, sound = {}, tracks = {}, clock }, state = {}) {
+export function planSpeaker(device, { light = {}, sound = {}, tracks = {}, clock, volume: level }, state = {}) {
   const commands = [];
   const settings = {};
   const wanted = Object.keys(tracks).find((name) => tracks[name]);
@@ -76,6 +87,7 @@ export function planSpeaker(device, { light = {}, sound = {}, tracks = {}, clock
   else Object.assign(settings, volume);
 
   if (clock !== undefined) settings.clock_on = clock;
+  if (level !== undefined) settings.volume = level;
   if (Object.keys(settings).length) commands.push(['set_device', { device, ...settings }]);
 
   if (light.on === false || light.brightness === 0) {

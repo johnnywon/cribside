@@ -5,7 +5,7 @@ import test from 'node:test';
 import { createClient } from '../src/client.js';
 
 // Answers the way Cribside's MCP server does: a session per caller, replies as server-sent events.
-async function fakeCribside(t, toolResult) {
+async function fakeCribside(t, toolResult, { notified = 202 } = {}) {
   const seen = [];
   const server = http.createServer(async (request, response) => {
     let text = '';
@@ -13,7 +13,7 @@ async function fakeCribside(t, toolResult) {
     const message = text ? JSON.parse(text) : null;
     seen.push({ method: request.method, session: request.headers['mcp-session-id'], message });
     if (request.method === 'DELETE') return response.writeHead(200).end();
-    if (message.id === undefined) return response.writeHead(202).end();
+    if (message.id === undefined) return response.writeHead(notified).end();
     const result = message.method === 'initialize' ? { protocolVersion: '2025-06-18' } : toolResult;
     response.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'abc' });
     response.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: message.id, result })}\n\n`);
@@ -62,4 +62,12 @@ test('does not mark a refused command as unsent', async (t) => {
   const cribside = await fakeCribside(t, { isError: true, content: [{ type: 'text', text: 'It may not have been applied.' }] });
 
   await assert.rejects(createClient(cribside.url).call('stop_sound'), (error) => !error.notSent);
+});
+
+test('closes the session even when setting it up fails part way', async (t) => {
+  const cribside = await fakeCribside(t, {}, { notified: 500 });
+
+  await assert.rejects(createClient(cribside.url).call('stop_sound'), (error) => error.notSent === true);
+
+  assert.equal(cribside.seen.at(-1).method, 'DELETE');
 });

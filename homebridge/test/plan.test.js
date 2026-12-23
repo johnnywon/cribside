@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { hexToHs, hsToHex, planNightLight, planSpeaker } from '../src/plan.js';
+import { hexToHs, hsToHex, planNightLight, planSpeaker, supersede } from '../src/plan.js';
 
 const device = 'Nursery Sound + Light';
 const quiet = { sound_playing: false, volume: 30, light_color: '#ffa800' };
@@ -73,4 +73,28 @@ test('colors convert both ways', () => {
   assert.equal(hsToHex(240, 100), '#0000ff');
   assert.deepEqual(hexToHs('#ff0000'), [0, 100]);
   assert.deepEqual(hexToHs('#00ff00'), [120, 100]);
+});
+
+test('a volume waiting on its own survives a sound tile being switched off', () => {
+  assert.equal(supersede({ volume: 10 }, { tracks: { Rain: false } }).volume, 10);
+});
+
+test('a newer volume replaces one waiting on its own, so it is set once', () => {
+  const next = supersede({ volume: 10 }, { sound: { volume: 25 } });
+
+  assert.deepEqual([next.volume, next.sound.volume], [25, undefined]);
+});
+
+test('a volume waiting on its own goes with a sound that is switched on', () => {
+  const next = supersede({ volume: 10 }, { sound: { on: true } });
+
+  assert.deepEqual([next.volume, next.sound.volume], [undefined, 10]);
+});
+
+const stops = (next) => planSpeaker('d', { sound: next.sound }).some(([tool]) => tool === 'stop_sound');
+
+test('a volume of 0 stays an off whatever volume was waiting', () => {
+  assert.equal(stops(supersede({ sound: { on: false, volume: 40 } }, { sound: { volume: 0 } })), true);
+  assert.equal(stops(supersede({ volume: 40 }, { sound: { volume: 0 } })), true);
+  assert.equal(stops(supersede(supersede({}, { sound: { volume: 0 } }), { sound: { volume: 25 } })), true);
 });
