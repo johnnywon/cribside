@@ -27,7 +27,7 @@ function fakeCribside(answers = {}) {
       return { confirmed: true, ...this.state };
     },
     commands() {
-      return this.calls.filter(([tool]) => !['list_devices', 'get_status'].includes(tool));
+      return this.calls.filter(([tool]) => !['list_devices', 'get_status', 'get_room'].includes(tool));
     },
   };
 }
@@ -227,4 +227,45 @@ test('looks again soon when Cribside is not up yet', async (t) => {
   await sleep(150);
 
   assert.ok(home.find('Nursery Light'));
+});
+
+const twoRooms = (get_room) => fakeCribside({
+  list_devices: () => ({ devices: [
+    { name: SPEAKER, type: 'sound_and_light' },
+    { name: CAMERA, type: 'camera' },
+    { name: 'Playroom camera', type: 'camera' },
+  ] }),
+  get_room,
+});
+
+test('a room without a speaker gets its readings from the camera', async (t) => {
+  const cribside = twoRooms(() => ({ temperature_c: 21.5, humidity: 47 }));
+  const home = await launch(t, { cribside });
+
+  assert.equal(value(home.tile('Playroom Temperature'), home.Characteristic.CurrentTemperature), 21.5);
+  assert.equal(value(home.tile('Playroom Humidity'), home.Characteristic.CurrentRelativeHumidity), 47);
+  assert.deepEqual(cribside.calls.filter(([tool]) => tool === 'get_room'), [['get_room', { device: 'Playroom camera' }]]);
+});
+
+test('adds no reading tiles until the camera has reported one', async (t) => {
+  const cribside = twoRooms(() => Promise.reject(new Error('camera busy')));
+  const home = await launch(t, { cribside });
+
+  assert.equal(home.find('Playroom Temperature'), undefined);
+  await set(home.tile('Playroom Camera Light'), home.Characteristic.On, true);
+  await home.platform.idle();
+  assert.deepEqual(cribside.commands(), [['set_night_light', { device: 'Playroom camera', on: true }]]);
+});
+
+test('reading tiles show no response when the camera stops answering', async (t) => {
+  let fail = false;
+  const cribside = twoRooms(() => (fail ? Promise.reject(new Error('camera gone')) : { temperature_c: 20, humidity: 40 }));
+  const home = await launch(t, { cribside });
+
+  fail = true;
+  await home.platform.refresh();
+
+  const temperature = home.tile('Playroom Temperature').getCharacteristic(home.Characteristic.CurrentTemperature);
+  await assert.rejects(temperature.handleGetRequest());
+  assert.equal(await home.tile('Playroom Camera Light').getCharacteristic(home.Characteristic.On).handleGetRequest(), false);
 });

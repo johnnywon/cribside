@@ -85,12 +85,16 @@ class Device {
 
   bind(service, characteristic, change) {
     const target = service.getCharacteristic(characteristic);
-    target.onGet(() => this.read(target));
+    target.onGet(() => this.read(target, service));
     if (change) target.onSet((value) => this.queue(change(value)));
   }
 
-  read(target) {
-    if (this.unreachable) {
+  offline() {
+    return this.unreachable;
+  }
+
+  read(target, service) {
+    if (this.offline(service)) {
       throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
     if (Date.now() - this.readAt > STALE_MS) this.refresh();
@@ -160,11 +164,15 @@ const SPEAKER_TILES = {
   humidity: 'HumiditySensor',
 };
 
+export function speakerRoom(name) {
+  return name.replace(/\s*sound( \+| and) light$/i, '');
+}
+
 export class SoundAndLight extends Device {
   kind = 'sound_and_light';
 
   get room() {
-    return this.name.replace(/\s*sound( \+| and) light$/i, '');
+    return speakerRoom(this.name);
   }
 
   tiles() {
@@ -267,31 +275,77 @@ export class SoundAndLight extends Device {
   }
 }
 
+const CAMERA_READINGS = [
+  { part: 'temperature', thing: 'Temperature', key: 'temperature_c' },
+  { part: 'humidity', thing: 'Humidity', key: 'humidity' },
+];
+
 // Cribside can switch a camera's night light but cannot read it, so the tile shows the last change.
 export class NightLight extends Device {
   kind = 'camera';
+  readings = {};
 
   get room() {
     return this.name.replace(/ camera( \d+)?$/i, '$1');
   }
 
-  tiles() {
-    return [{ part: 'camera-light', thing: 'Camera Light' }];
+  // A room with a speaker already has its temperature and humidity.
+  get covered() {
+    return this.platform.speakerRooms.has(this.room);
   }
 
-  serviceName() {
-    return 'Lightbulb';
+  tiles() {
+    const readings = this.covered ? [] : CAMERA_READINGS.filter(({ key }) => this.readings[key] !== undefined);
+    return [{ part: 'camera-light', thing: 'Camera Light' }, ...readings];
+  }
+
+  // Reading tiles from last time stay until the camera answers.
+  keeps(part) {
+    return !this.covered && CAMERA_READINGS.some((tile) => tile.part === part && this.readings[tile.key] === undefined);
+  }
+
+  serviceName(part) {
+    return part === 'camera-light' ? 'Lightbulb' : SPEAKER_TILES[part];
   }
 
   wire(part, service) {
     const { Characteristic } = this.hap;
-    this.startDim(service);
-    this.bind(service, Characteristic.On, (on) => ({ night: { on } }));
-    this.bind(service, Characteristic.Brightness, (brightness) => ({ night: { brightness } }));
-    this.state = { on: service.getCharacteristic(Characteristic.On).value };
+    if (part === 'temperature') {
+      this.bind(service, Characteristic.CurrentTemperature);
+    } else if (part === 'humidity') {
+      this.bind(service, Characteristic.CurrentRelativeHumidity);
+    } else {
+      this.startDim(service);
+      this.bind(service, Characteristic.On, (on) => ({ night: { on } }));
+      this.bind(service, Characteristic.Brightness, (brightness) => ({ night: { brightness } }));
+      this.state = { on: service.getCharacteristic(Characteristic.On).value };
+    }
   }
 
-  async refresh() {}
+  offline(service) {
+    return this.silent && service !== this.services.get('camera-light');
+  }
+
+  refresh() {
+    if (this.covered) return Promise.resolve();
+    this.reading ??= this.platform.client
+      .call('get_room', { device: this.name })
+      .then((readings) => {
+        this.silent = false;
+        this.readAt = Date.now();
+        this.readings = readings;
+        this.sync();
+        this.show();
+      })
+      .catch((error) => {
+        this.silent = true;
+        this.platform.log.warn(`${this.name}: ${error.message}`);
+      })
+      .finally(() => {
+        this.reading = undefined;
+      });
+    return this.reading;
+  }
 
   plan(batch) {
     return planNightLight(this.name, batch.night);
@@ -303,7 +357,10 @@ export class NightLight extends Device {
   }
 
   show() {
-    this.set('camera-light', this.hap.Characteristic.On, this.state.on);
-    this.set('camera-light', this.hap.Characteristic.Brightness, this.state.brightness);
+    const { Characteristic } = this.hap;
+    this.set('camera-light', Characteristic.On, this.state?.on);
+    this.set('camera-light', Characteristic.Brightness, this.state?.brightness);
+    this.set('temperature', Characteristic.CurrentTemperature, this.readings.temperature_c);
+    this.set('humidity', Characteristic.CurrentRelativeHumidity, this.readings.humidity);
   }
 }

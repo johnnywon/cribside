@@ -1,0 +1,41 @@
+diff -ru a/src/camera.js b/src/camera.js
+--- a/src/camera.js
++++ b/src/camera.js
+@@ -31,7 +31,7 @@
+             .setCharacteristic(this.hap.Characteristic.Model, 'Nanit Camera')
+             .setCharacteristic(this.hap.Characteristic.SerialNumber, baby.camera?.uid || baby.uid)
+             .setCharacteristic(this.hap.Characteristic.FirmwareRevision, '1.0.0');
+-        this.setupSensors();
++        this.removeEmptySensors();
+         this.setupCamera();
+     }
+     setupCamera() {
+@@ -101,13 +101,6 @@
+                     ],
+                 },
+             },
+-            recording: {
+-                options: RECORDING_OPTIONS,
+-                delegate: this.recordingDelegate,
+-            },
+-            sensors: {
+-                motion: this.motionService,
+-            },
+         };
+         this.cameraController = new this.hap.CameraController(options);
+         this.streamingDelegate.controller = this.cameraController;
+@@ -123,6 +116,14 @@
+         this.accessory.configureController(this.cameraController);
+         if (this.streamingDelegate.startSensorPolling) {
+             this.streamingDelegate.startSensorPolling();
++        }
++    }
++    // Cloud mode has no temperature, humidity or motion readings, and cannot record.
++    removeEmptySensors() {
++        const { TemperatureSensor, HumiditySensor, MotionSensor } = this.hap.Service;
++        for (const type of [TemperatureSensor, HumiditySensor, MotionSensor]) {
++            const service = this.accessory.getService(type);
++            if (service) this.accessory.removeService(service);
+         }
+     }
+     setupSensors() {

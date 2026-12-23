@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { createClient } from './client.js';
-import { NightLight, SoundAndLight } from './devices.js';
+import { NightLight, SoundAndLight, speakerRoom } from './devices.js';
 
 export const PLUGIN_NAME = 'homebridge-cribside';
 export const PLATFORM_NAME = 'Cribside';
@@ -64,6 +64,9 @@ export class CribsidePlatform {
     for (const { context } of this.cached.values()) {
       if (context.kind && !listed.has(context.kind)) found.push({ name: context.device, type: context.kind });
     }
+    this.speakerRooms = new Set(
+      found.filter(({ type }) => type === 'sound_and_light').map(({ name }) => speakerRoom(name)),
+    );
     const names = new Set();
     for (const { name, type } of found) {
       const Kind = KINDS[type];

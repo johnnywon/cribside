@@ -11,7 +11,7 @@ Each control is its own tile, named for the room. A speaker named `Nursery Sound
 | Nursery Light | On, off, brightness and color |
 | Nursery Sound | On and off. The fan speed is the volume |
 | Nursery Rain, White Noise, Waves, Lullaby | Plays that sound |
-| Nursery Temperature, Nursery Humidity | Readings |
+| Nursery Temperature, Nursery Humidity | Readings. A camera in a room without a speaker provides its own |
 | Nursery Camera Light | The camera night light |
 
 The camera light tile shows the last change made from Apple Home. Changes made in the Nanit app show within two minutes.
@@ -22,7 +22,7 @@ Start Cribside first with `cribside service install`. Then, in this folder:
 
 ```bash
 npm pack
-npm install -g homebridge ./homebridge-cribside-0.2.0.tgz
+npm install -g homebridge ./homebridge-cribside-0.3.0.tgz
 ```
 
 Add the platform to the Homebridge `config.json`:
@@ -42,7 +42,11 @@ In the Home app, tap +, Add Accessory, More options, choose the bridge and enter
 
 ## Video
 
-[homebridge-nanit-pro](https://github.com/GhostOnyx/homebridge-nanit-pro) adds the cameras. Install it next to this plugin. It needs `ffmpeg` on Homebridge's `PATH`. Then sign in to Nanit:
+[homebridge-nanit-pro](https://github.com/GhostOnyx/homebridge-nanit-pro) adds the cameras. Install it next to this plugin. It needs `ffmpeg` on Homebridge's `PATH`.
+
+In cloud mode the plugin's temperature, humidity and motion tiles never get a value, and it cannot record. [This patch](patches/homebridge-nanit-pro-1.1.17.patch) removes them from version 1.1.17. Apply it with `patch -p1` in the installed package folder.
+
+Then sign in to Nanit:
 
 ```bash
 node tools/nanit-signin.mjs
